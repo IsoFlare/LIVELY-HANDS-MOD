@@ -127,7 +127,7 @@ Copyright © 2026 IsoFlare. **All rights reserved.**
 
 This is **not** open source. You may download, install and test Lively Hands for personal use and
 report bugs. You may **not** re-upload, redistribute, sell, fork-and-republish, repackage, or build
-a derivative or a copy of it without written permission from IsoFlare. See [LICENSE](LICENSE) for the
+a derivative or a copy of it without written permission from IsoFlare. Seee [LICENSE](LICENSE) for the
 full terms. Want to include it in a modpack or make a video? Open an issue and ask first.
 
 If you find a copy of this mod posted somewhere without credit or permission, please let me know by
