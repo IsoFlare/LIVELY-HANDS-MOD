@@ -20,7 +20,7 @@
 
 ## Download and test
 
-1. Go to the **[Releases page](../../releases)** and download the latest `lively_hands-x.y.z.smod`.
+1. Download **[lively_hands-0.4.0.smod](downloads/lively_hands-0.4.0.smod)** (click it, then the download button), or check the **[Releases page](../../releases)** for newer versions.
 2. **Phone (64-bit ARM, Starling Preview):** open the `.smod` with Starling, then go to
    **Options > Mods > Compile**.
 3. If the build fails, send the ZIP from **Options > Diagnostics** in a new issue.
