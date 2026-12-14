@@ -61,10 +61,11 @@ pub mod g {
     pub const SWITCH: usize = 20;
     pub const ACTIONS: usize = 21;
     pub const COMBO: usize = 22;
+    pub const PACKS: usize = 23;
 }
 
 /// Order matches [`g`].
-pub const GLOBAL: [Field; 23] = [
+pub const GLOBAL: [Field; 24] = [
     toggle("enabled", "Lively Hands", true),
     toggle("arms", "Show arms", true),
     slider("hand_scale", "Hand scale", 0.5, 1.5, 0.05, 1.0),
@@ -88,6 +89,7 @@ pub const GLOBAL: [Field; 23] = [
     slider("switch", "Item switching", 0.0, 2.0, 0.05, 1.0),
     slider("actions", "Action effects", 0.0, 2.0, 0.05, 1.0),
     toggle("combo", "Combo swings", true),
+    toggle("packs", "Fit 3D packs", true),
 ];
 
 /// Position, rotation and scale: for each hand, and the start of each profile.
@@ -179,7 +181,7 @@ pub const PRESETS: [&str; 6] = ["Default", "Calm", "Lively", "Cinematic", "Compa
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
-    pub global: [f32; 23],
+    pub global: [f32; 24],
     /// Main, off.
     pub hands: [[f32; 7]; 2],
     /// The arm alone, to line it up with the item.

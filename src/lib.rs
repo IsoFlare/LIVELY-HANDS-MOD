@@ -8,19 +8,27 @@ pub mod ui;
 mod gui;
 mod motion;
 mod moves;
+mod gait;
+mod pack;
 
 use anim::{Frame, HandState};
 use config::{g, Category, Config};
 use mod_api::{
     self, ClientHost, ClientTickPostEvent, Flow, Hand, HandDrawContext, Hooks, ItemStack,
     KeyConflictContext, KeyRegistration, MainHand, Registrar, RegistrationContext, RenderHandEvent,
-    ScreenInitPostEvent, UseAnimation,
+    ScreenInitPostEvent, UseAnimation, ClientReloadHost, ClientResourcesReloadedEvent, Identifier, PackType,
 };
-use rig::{Kind, Op, Ops, Use};
+use rig::{Kind, Op, Ops, Use, V};
+use std::collections::HashMap;
+use std::io::Read;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 pub(crate) const ID: &str = "lively_hands";
+
+/// Bumped when resource packs reload, so models are read again.
+static RELOADS: AtomicU32 = AtomicU32::new(0);
 
 /// Everything that changes while the game runs.
 pub(crate) struct App {
@@ -35,6 +43,9 @@ pub(crate) struct App {
     pub screen_was_open: bool,
     pub opened_at: f32,
     started: Instant,
+    /// Handles found in the packs' models, per item and side.
+    grips: HashMap<(u64, bool), Option<V>>,
+    grips_for: u32,
 }
 
 impl Default for App {
@@ -50,6 +61,8 @@ impl Default for App {
             screen_was_open: false,
             opened_at: 0.0,
             started: Instant::now(),
+            grips: HashMap::new(),
+            grips_for: 0,
         }
     }
 }
@@ -58,6 +71,39 @@ impl App {
     pub fn now(&self) -> f32 {
         self.started.elapsed().as_secs_f32()
     }
+
+    /// Where this item is held. The pack's model is read once, then remembered.
+    fn grip(&mut self, host: &dyn ClientHost, stack: Option<&ItemStack>, kind: Kind, item: u64, left: bool) -> V {
+        let built_in = rig::grip(kind);
+        let Some(stack) = stack else { return built_in };
+        if self.config.global[g::PACKS] <= 0.5 {
+            return built_in;
+        }
+        let reloads = RELOADS.load(Ordering::Relaxed);
+        if self.grips_for != reloads {
+            self.grips.clear();
+            self.grips_for = reloads;
+        }
+        self.grips
+            .entry((item, left))
+            .or_insert_with(|| stack.item().id(host).and_then(|id| pack_grip(host, id, kind, left)))
+            .unwrap_or(built_in)
+    }
+}
+
+/// Follows the winning pack's item definition to its model and finds the handle.
+fn pack_grip(host: &dyn ClientHost, id: &str, kind: Kind, left: bool) -> Option<V> {
+    let open = |name: &str| -> Option<String> {
+        let at = Identifier::parse(name).ok()?;
+        let reader = host.open_resource(PackType::ClientResources, &at).ok()??;
+        let mut text = String::new();
+        // No model is near this size; a broken pack can't stall the game.
+        reader.take(2 << 20).read_to_string(&mut text).ok()?;
+        Some(text)
+    };
+    let (space, path) = id.split_once(':').unwrap_or(("minecraft", id));
+    let definition = pack::Json::parse(&open(&format!("{space}:items/{path}.json"))?)?;
+    pack::grip(&pack::load(pack::model_of(&definition)?, &open), kind, left)
 }
 
 #[derive(Default)]
@@ -130,6 +176,23 @@ fn held(host: &dyn ClientHost, stack: Option<&ItemStack>) -> Held {
     held
 }
 
+/// Ticks to load this crossbow: Quick Charge takes five off per level.
+fn charge_ticks(stack: &ItemStack) -> f32 {
+    use mod_api::Tag;
+    const KEY: &str = "minecraft:enchantments";
+    const QUICK: &str = "minecraft:quick_charge";
+    let same = |key: &[u16], name: &str| key.iter().copied().eq(name.encode_utf16());
+    let level = stack.components().and_then(|c| {
+        let (_, tag) = c.as_nbt().iter().find(|(key, _)| same(&key.0, KEY))?;
+        let Tag::Compound(levels) = tag else { return None };
+        match levels.iter().find(|(key, _)| same(&key.0, QUICK))?.1 {
+            Tag::Int(n) => Some(*n as f32),
+            _ => None,
+        }
+    });
+    (25.0 - 5.0 * level.unwrap_or(0.0)).max(1.0)
+}
+
 fn charged(stack: &ItemStack) -> bool {
     use mod_api::Tag;
     const KEY: &str = "minecraft:charged_projectiles";
@@ -170,6 +233,10 @@ impl Hooks for Mod {
                 host.mod_screen_open(ID);
             }
         }
+    }
+
+    fn client_resources_reloaded(&self, _host: &dyn ClientReloadHost, _event: &mut ClientResourcesReloadedEvent) {
+        RELOADS.fetch_add(1, Ordering::Relaxed);
     }
 
     fn screen_init_post(&self, host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
@@ -277,6 +344,8 @@ impl Hooks for Mod {
             rod: info.rod.then_some(app.track.hook),
             poke,
             lower,
+            grip: app.grip(host, stack, info.kind, info.item, left),
+            charge: if matches!(used, Use::Crossbow { .. }) { stack.map_or(25.0, charge_ticks) } else { 25.0 },
             other_swing: if index == 1 { app.hands[0].swinging(now) } else { 0.0 },
         };
         let out = anim::compose(&app.config, &mut app.hands[index], &frame, &motion);

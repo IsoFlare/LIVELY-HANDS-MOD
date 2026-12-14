@@ -20,12 +20,28 @@
 
 ## Download and test
 
-1. Download **[lively_hands-0.4.0.smod](downloads/lively_hands-0.4.0.smod)** (click it, then the download button), or check the **[Releases page](../../releases)** for newer versions.
+1. Download **[lively_hands-0.5.0.smod](downloads/lively_hands-0.5.0.smod)** (click it, then the download button), or check the **[Releases page](../../releases)** for newer versions. Older version: [0.4.0](downloads/lively_hands-0.4.0.smod).
 2. **Phone (64-bit ARM, Starling Preview):** open the `.smod` with Starling, then go to
    **Options > Mods > Compile**.
 3. If the build fails, send the ZIP from **Options > Diagnostics** in a new issue.
 
-Current version: **0.4.0 (beta)**
+Current version: **0.5.0 (beta)**
+
+## Showcase
+
+[![Lively Hands 0.5.0 showcase](docs/showcase-preview.png)](docs/showcase-preview.mp4)
+
+▶ [Watch the 2 minute showcase](docs/showcase-preview.mp4). **Note:** this is a *preview render* made to show the
+animations, **not recording from inside the game**.
+
+## What's new in 0.5.0
+
+- Each kind of item has its own way of being carried while standing, walking and running, with a small
+  flourish now and then when you stand still.
+- Loading a crossbow and drawing a bow use both hands.
+- **Resource pack support:** with *Fit 3D packs* on (General tab), the mod reads the pack's model for the
+  held item and puts the hand on its handle. This is worked out from the model's shape, so a few models
+  may need the Hands tab to nudge them.
 
 ## Reporting bugs
 
@@ -92,6 +108,8 @@ Source layout:
 - `src/lib.rs`: game hooks and arm drawing
 - `src/anim.rs`: swings, item behaviour and the final pose
 - `src/rig.rs`: hand geometry and body motion
+- `src/gait.rs`: carrying styles while standing, walking and running
+- `src/pack.rs`: resource pack model reading and hand fitting
 - `src/motion.rs`: per-tick reading of the player
 - `src/config.rs`: settings, categories, presets, file format
 - `src/ui.rs`: settings screen layout and actions; `src/gui.rs`: the screen in game and the files

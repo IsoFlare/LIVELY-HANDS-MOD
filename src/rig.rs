@@ -250,16 +250,35 @@ pub fn flat_point(x: f32, y: f32) -> V {
     model_point([1.13, 3.2, 1.13], [0.0, -90.0, 25.0], 0.68, [x, y, 8.0])
 }
 
+/// The handle on the vanilla picture, in model pixels.
+pub fn grip_pixel(kind: Kind) -> Option<V> {
+    let (x, y) = match kind {
+        Kind::Sword => (3.5, 3.5),
+        Kind::Tool => (4.0, 4.0),
+        Kind::Mace => (3.0, 3.0),
+        Kind::Rod => (3.5, 3.0),
+        // The wrapped middle of the limb.
+        Kind::Bow => (6.0, 10.5),
+        Kind::Crossbow => (12.5, 3.5),
+        Kind::Generic | Kind::Food | Kind::Torch => (8.0, 3.0),
+        Kind::Block | Kind::Hanging | Kind::Trident | Kind::Shield | Kind::Untouched => return None,
+    };
+    Some([x, y, 8.0])
+}
+
+/// A pixel of the crossbow's picture, which lies flat.
+pub fn crossbow_point(x: f32, y: f32) -> V {
+    model_point([1.13, 3.2, 1.13], [-90.0, 0.0, -55.0], 0.68, [x, y, 8.0])
+}
+
 /// Where the fingers meet the item, relative to the item anchor. Each point is
 /// the handle in the vanilla texture, run through that model's transform.
 pub fn grip(kind: Kind) -> V {
+    let [x, y, z] = grip_pixel(kind).unwrap_or([8.0, 3.0, 8.0]);
     match kind {
-        Kind::Sword => flat_point(3.5, 3.5),
-        Kind::Tool => flat_point(4.0, 4.0),
-        Kind::Mace => model_point([0.0, 3.0, 0.8], [0.0, -90.0, 25.0], 0.9, [3.0, 3.0, 8.0]),
-        Kind::Rod => model_point([0.0, 1.6, 0.8], [0.0, 90.0, 25.0], 0.68, [3.5, 3.0, 8.0]),
-        Kind::Bow => flat_point(5.0, 11.0),
-        Kind::Crossbow => model_point([1.13, 3.2, 1.13], [-90.0, 0.0, -55.0], 0.68, [12.5, 3.5, 8.0]),
+        Kind::Mace => model_point([0.0, 3.0, 0.8], [0.0, -90.0, 25.0], 0.9, [x, y, z]),
+        Kind::Rod => model_point([0.0, 1.6, 0.8], [0.0, 90.0, 25.0], 0.68, [x, y, z]),
+        Kind::Crossbow => crossbow_point(x, y),
         // Special models: a point part way up the shaft, and the handle behind the plate.
         Kind::Trident => [0.31, -0.10, 0.03],
         Kind::Shield => [-0.06, -0.55, 0.16],
@@ -267,8 +286,30 @@ pub fn grip(kind: Kind) -> V {
         Kind::Block => model_point([0.0; 3], [0.0, 45.0, 0.0], 0.4, [11.0, 0.0, 11.0]),
         // The top of the chain: the lantern hangs under the fist.
         Kind::Hanging => flat_point(8.5, 14.0),
-        _ => flat_point(8.0, 3.0),
+        _ => flat_point(x, y),
     }
+}
+
+/// Where a point of an item being used is in view space, including the game's
+/// stretch along the aim of a drawn bow or crossbow.
+pub fn use_point(left: bool, equip: f32, attack: f32, used: Use, local: V) -> V {
+    let anchor = item_anchor(left, equip, attack, used);
+    let power = match used {
+        Use::Bow { ticks } => {
+            let t = ticks / 20.0;
+            ((t * t + t * 2.0) / 3.0).clamp(0.0, 1.0)
+        }
+        Use::Crossbow { ticks } => (ticks / 25.0).clamp(0.0, 1.0),
+        _ => return crate::math::Affine::from_ops(&anchor).point(local),
+    };
+    let mut before = Ops::default();
+    let count = anchor.iter().count();
+    for op in anchor.iter().take(count - 1) {
+        before.push(op);
+    }
+    let mut p = rotate(local, 1, side(left) * -45.0);
+    p[2] *= 1.0 + power * 0.2;
+    crate::math::Affine::from_ops(&before).point(p)
 }
 
 /// The game holds items at the very bottom of the screen, so an arm under one
@@ -315,16 +356,16 @@ pub fn arm_angled(left: bool, at: V, yaw: f32, pitch: f32) -> Ops {
     o
 }
 
-/// The arm under a held item. A lantern is held out flatter, above it.
-pub fn holding_arm(left: bool, kind: Kind) -> Ops {
+/// The arm under a held item whose handle is at `g`. A lantern is held out
+/// flatter, above it.
+pub fn holding_arm(left: bool, kind: Kind, g: V) -> Ops {
     if kind == Kind::Hanging {
-        let g = grip(kind);
         arm_angled(left, [side(left) * g[0], g[1], g[2]], 48.0, -68.0)
     } else {
-        // A little past the handle, so the fingers close over it.
-        let g = grip(kind);
+        // A little past the handle, so the fingers close over it; a bow is thin.
+        let past = if kind == Kind::Bow { 0.0 } else { 0.04 };
         let along = rotate(rotate(rotate([0.0, 1.0, 0.0], 1, side(left) * 35.0), 0, -52.0), 1, side(left) * 38.0);
-        arm_to(left, [side(left) * g[0] + 0.05 * along[0], g[1] + 0.05 * along[1], g[2] + 0.05 * along[2]])
+        arm_to(left, [side(left) * g[0] + past * along[0], g[1] + past * along[1], g[2] + past * along[2]])
     }
 }
 
@@ -406,7 +447,7 @@ impl Default for Strength {
     }
 }
 
-fn rotate(v: V, axis: usize, degrees: f32) -> V {
+pub fn rotate(v: V, axis: usize, degrees: f32) -> V {
     let (s, c) = degrees.to_radians().sin_cos();
     let [x, y, z] = v;
     match axis {

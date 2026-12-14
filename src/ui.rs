@@ -8,7 +8,7 @@ const ITEMS: usize = 2;
 const MOTION: usize = 3;
 const PRESET_TAB: usize = 4;
 
-const GENERAL_ROWS: [usize; 11] = [g::ENABLED, g::ARMS, g::HAND_SCALE, g::ARM_X, g::ARM_Y, g::ARM_Z,
+const GENERAL_ROWS: [usize; 12] = [g::ENABLED, g::ARMS, g::PACKS, g::HAND_SCALE, g::ARM_X, g::ARM_Y, g::ARM_Z,
     g::SPEED, g::INTENSITY, g::SMOOTH, g::TRANSITION, g::ACTIONS];
 const MOTION_ROWS: [usize; 12] = [g::COMBO, g::SWING_SPEED, g::SWING_ANGLE, g::SWITCH, g::IDLE, g::WALK, g::SPRINT,
     g::LOOK, g::JUMP, g::SNEAK, g::SWIM, g::CLIMB];

@@ -2,6 +2,7 @@
 use crate::config::{g, p, Category, Config};
 use crate::math::Affine;
 use crate::moves::{self, Pose};
+use crate::gait::{self, Pace};
 use crate::rig::{self, Kind, Motion, Op, Ops, Strength, Use, V};
 
 const PI: f32 = std::f32::consts::PI;
@@ -56,6 +57,10 @@ pub struct Frame {
     pub lower: f32,
     /// How far the main hand is through its swing, so the other can react.
     pub other_swing: f32,
+    /// The item's handle, in the form of [`rig::grip`].
+    pub grip: V,
+    /// Ticks a crossbow takes to load.
+    pub charge: f32,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -79,6 +84,8 @@ pub struct HandState {
     /// Whether the current swing is a bare-handed punch.
     punch: bool,
     blocking: bool,
+    /// How far the hand under a loaded crossbow has come up.
+    support: f32,
     act: Option<(Act, f32)>,
     switch_at: Option<f32>,
     busy: f32,
@@ -323,9 +330,15 @@ fn item_motion(f: &Frame, hand: &HandState, time: f32, amount: f32, actions: f32
             t[1] += wave(27.0) * 0.003 * actions;
         }
         Use::Crossbow { ticks } => {
-            let crank = (ticks * 0.9).sin();
-            t[1] += crank * 0.015 * actions;
-            r[0] += crank * 4.0 * actions;
+            let q = (ticks / f.charge.max(1.0)).clamp(0.0, 1.0);
+            let pull = smooth_step((q - 0.2) / 0.65);
+            // Tipped towards the pulling hand, straining, then a click.
+            // The top turned towards the eye, to show the string being drawn.
+            r[0] += (22.0 * smooth_step(q * 4.0) + 6.0 * pull) * actions;
+            r[2] += s * 8.0 * smooth_step(q * 4.0) * actions;
+            t[1] += wave(34.0) * 0.004 * pull * (1.0 - smooth_step((q - 0.8) * 8.0)) * actions;
+            let click = ((q - 0.88) / 0.12).clamp(0.0, 1.0);
+            t[1] -= (click * PI).sin() * 0.035 * actions;
         }
         Use::Block => {
             r[2] += s * -10.0 * hand.busy * actions;
@@ -463,11 +476,24 @@ pub fn compose(cfg: &Config, hand: &mut HandState, f: &Frame, motion: &Motion) -
         let (it, ir) = item_motion(f, hand, m.time, gl[g::IDLE] * overall, gl[g::ACTIONS]);
         add(it, ir);
     }
-    // Sprinting pulls the hands in and tips them; gliding sweeps them back.
-    add(
-        [s * -0.03 * m.sprint, -0.04 * m.sprint, 0.0],
-        [-6.0 * m.sprint * overall, s * 8.0 * m.sprint * overall, s * 10.0 * m.sprint * overall],
-    );
+    // How this kind of thing is carried, quiet while it is used or swung.
+    let u_now = hand.swing(f.now, swing_speed);
+    let quiet = (1.0 - hand.busy) * (1.0 - smooth_step(u_now.min(1.0 - u_now) * 6.0));
+    let mut wrist = [0.0f32; 3];
+    if !f.empty && f.known_pose {
+        let moving = motion.speed.min(1.0).max(0.0);
+        let ground = (1.0 - motion.swim.max(motion.crawl).max(motion.climb)).clamp(0.0, 1.0) * quiet;
+        let g = gait::gait(f.category, f.kind, Pace {
+            time: m.time + f.hand as f32 * 3.1,
+            stride: motion.stride + if f.left { PI } else { 0.0 },
+            idle: gl[g::IDLE] * overall * quiet,
+            walk: moving * (1.0 - motion.sprint.clamp(0.0, 1.0)) * gl[g::WALK] * overall * ground,
+            run: motion.sprint.clamp(0.0, 1.0) * moving * gl[g::SPRINT] * overall * ground,
+        });
+        add([s * g.t[0], g.t[1], g.t[2]], [g.r[0], s * g.r[1], s * g.r[2]]);
+        wrist = [g.wrist[0], s * g.wrist[1], s * g.wrist[2]];
+    }
+    // Gliding sweeps the hands back.
     add([s * 0.10 * m.glide, -0.06 * m.glide, 0.14 * m.glide], [8.0 * m.glide, 0.0, s * -14.0 * m.glide]);
 
     // Smoothness puts the hands on a spring, so they carry weight and settle
@@ -532,12 +558,32 @@ pub fn compose(cfg: &Config, hand: &mut HandState, f: &Frame, motion: &Motion) -
     if arms && !f.empty && matches!(f.used, Use::None | Use::Charged | Use::Bow { .. }) {
         let up = rig::hold_offset(f.left, f.kind);
         for i in 0..3 {
-            t[i] += up[i] * (1.0 - hand.busy * if matches!(f.used, Use::Bow { .. }) { 0.0 } else { 1.0 });
+            // In use, the item goes back to the game's own aim.
+            t[i] += up[i] * (1.0 - hand.busy);
         }
     }
 
+    // Bring loading and aiming where the hands can be seen: a drawn bow a
+    // little further from the eye, a crossbow up from the bottom edge.
+    let aim = match f.used {
+        _ if f.empty || !arms => [0.0; 3],
+        Use::Bow { ticks } => {
+            let k = smooth_step(ticks / 6.0);
+            [s * -0.10 * k, -0.02 * k, -0.22 * k]
+        }
+        Use::Crossbow { ticks } => {
+            let k = smooth_step(ticks / 4.0);
+            [s * -0.06 * k, 0.17 * k, -0.08 * k]
+        }
+        Use::Charged => [0.0, 0.08, 0.0],
+        _ => [0.0; 3],
+    };
+    for i in 0..3 {
+        t[i] += aim[i];
+    }
+
     // The grip point is what everything turns and grows about.
-    let grip = rig::grip(f.kind);
+    let grip = f.grip;
     let base = [s * 0.56, -0.52 - f.equip * 0.6, -0.72];
     // A held use carries the item elsewhere (to the mouth), so turn it where it is:
     // turning about the resting grip would swing it off the screen.
@@ -628,34 +674,87 @@ pub fn compose(cfg: &Config, hand: &mut HandState, f: &Frame, motion: &Motion) -
     } else {
         placed.then(adjust(&std::array::from_fn(|i| profile[i])))
     };
-    let (translation, rotation, scale) = item.then(swapped).parts();
+    // The wrist turns the item in the fist; the arm stays.
+    let mut turn_item = Ops::default();
+    turn_item
+        .push(Op::T(grip_now))
+        .push(Op::Rx(wrist[0]))
+        .push(Op::Ry(wrist[1]))
+        .push(Op::Rz(wrist[2]))
+        .push(Op::T([-grip_now[0], -grip_now[1], -grip_now[2]]));
+    let turned = if f.empty { item } else { item.then(Affine::from_ops(&turn_item)) };
+    let (translation, rotation, scale) = turned.then(swapped).parts();
 
     // A drawn bow comes close to the eye, where a full arm would fill the view.
-    let slim = if matches!(f.used, Use::Bow { .. }) { 0.7 } else { 1.0 };
+    let slim = match f.used {
+        Use::Bow { .. } => 0.6,
+        Use::Crossbow { .. } | Use::Charged => 0.75,
+        _ => 1.0,
+    };
+    let size = [gl[g::ARM_X] * slim, gl[g::ARM_Y], gl[g::ARM_Z] * slim];
+    // While an item is in use the game turns it every which way, so the arm does
+    // not turn with it: it reaches up from below to wherever the handle now is.
+    let held_at = rig::use_point(f.left, f.equip, f.attack, f.used, [s * grip[0], grip[1], grip[2]]);
     let arm = (arms && !f.empty && f.known_pose).then(|| {
-        let (t, r, k) = placed.then(adjust(&cfg.arms[f.hand])).then(arm_core).parts();
+        let aimed = matches!(f.used, Use::Eat { .. } | Use::Bow { .. } | Use::Crossbow { .. } | Use::Charged);
+        let core = if aimed { Affine::IDENTITY } else { arm_core };
+        let (t, r, k) = placed.then(adjust(&cfg.arms[f.hand])).then(core).parts();
         let mut list = Ops::default();
         list.push(Op::T(t))
             .push(Op::Rx(r[0]))
             .push(Op::Ry(r[1]))
             .push(Op::Rz(r[2]))
             .push(Op::S([k; 3]));
-        let size = [gl[g::ARM_X] * slim, gl[g::ARM_Y], gl[g::ARM_Z] * slim];
-        list.extend(&rig::sized(&rig::holding_arm(f.left, f.kind), size));
+        let shape = if aimed {
+            let (yaw, pitch) = match f.used {
+                Use::Bow { .. } => (24.0, -46.0),
+                Use::Crossbow { .. } | Use::Charged => (26.0, -18.0),
+                _ => (32.0, -48.0),
+            };
+            rig::arm_angled(f.left, held_at, yaw, pitch)
+        } else {
+            rig::holding_arm(f.left, f.kind, grip)
+        };
+        list.extend(&rig::sized(&shape, size));
         list
     });
-    // Drawing a bow: the free hand takes the string and pulls it back.
+
+    // The free hand: on the bowstring, loading a crossbow, or under a loaded one.
+    let loaded = f.used == Use::Charged && f.hand == 0;
+    hand.support = if loaded { hand.support + (1.0 - hand.support) * toward(9.0) } else { 0.0 };
+    // A point of the item, given as a pixel of the vanilla picture, moved with
+    // the handle so that a pack's own model keeps the hands together.
+    let on_item = |pixel: V, used: Use| {
+        let plain = rig::grip(f.kind);
+        let local = [s * (grip[0] + pixel[0] - plain[0]), grip[1] + pixel[1] - plain[1], grip[2] + pixel[2] - plain[2]];
+        placed.then(adjust(&std::array::from_fn(|i| profile[i]))).point(rig::use_point(f.left, f.equip, f.attack, used, local))
+    };
+    // The string hand is closest to the eye, so it is drawn finest.
+    let fine = [size[0] * 0.75, size[1], size[2] * 0.75];
+    let free = |at: V, yaw: f32, pitch: f32| Some(rig::sized(&rig::arm_angled(!f.left, at, yaw, pitch), fine));
     let other = match f.used {
-        Use::Bow { ticks } if arms && !f.empty => {
+        _ if !arms || f.empty => None,
+        Use::Bow { ticks } => {
             let pull = (ticks / 20.0).min(1.0);
-            let nock = rig::flat_point(8.0 + 3.0 * pull, 8.0 - 3.0 * pull);
-            let near = item.then(vanilla).point([s * nock[0], nock[1], nock[2]]);
-            // Further along the same line of sight: the same spot on screen,
-            // without the arm looming.
-            let at = [near[0] * 1.8, near[1] * 1.8, near[2] * 1.8];
-            // Up from below, as a hand at the string does.
-            let size = [gl[g::ARM_X] * slim, gl[g::ARM_Y], gl[g::ARM_Z] * slim];
-            Some(rig::sized(&rig::arm_angled(!f.left, at, -12.0, -30.0), size))
+            let nock = rig::flat_point(8.0 + 4.5 * pull, 7.0 - 3.5 * pull);
+            free(on_item(nock, f.used), 42.0, -58.0)
+        }
+        Use::Crossbow { ticks } => {
+            let q = (ticks / f.charge.max(1.0)).clamp(0.0, 1.0);
+            let reach = smooth_step(q / 0.2);
+            let pull = smooth_step((q - 0.2) / 0.65);
+            let string = rig::crossbow_point(8.5 + 3.0 * pull, 7.5 - 3.0 * pull);
+            let mut at = on_item(string, f.used);
+            // Comes in from off the screen to take the string, lets go on the click.
+            let off = (1.0 - reach) + smooth_step((q - 0.92) / 0.08) * 0.25;
+            at[0] -= s * 0.22 * off;
+            at[1] -= 0.30 * off;
+            free(at, 66.0, -30.0)
+        }
+        Use::Charged if loaded => {
+            let mut at = on_item(rig::crossbow_point(7.0, 8.5), Use::Charged);
+            at[1] -= 0.06 + 0.5 * (1.0 - hand.support);
+            free(at, 62.0, -24.0)
         }
         _ => None,
     };
@@ -685,6 +784,8 @@ mod tests {
             poke: false,
             lower: 0.0,
             other_swing: 0.0,
+            grip: rig::grip(Kind::Generic),
+            charge: 25.0,
         }
     }
 
@@ -778,12 +879,12 @@ mod tests {
         cfg.global[g::SMOOTH] = 0.0;
         let mut h = HandState::default();
         let mut f = frame();
-        (f.category, f.kind, f.poke) = (Category::Pickaxe, Kind::Tool, true);
+        (f.category, f.kind, f.poke, f.grip) = (Category::Pickaxe, Kind::Tool, true, rig::grip(Kind::Tool));
         compose(&cfg, &mut h, &f, &Motion::default());
         f.poke = false;
         let grip = rig::grip(Kind::Tool);
         let mut held = Ops::default();
-        held.extend(&rig::holding_arm(false, Kind::Tool));
+        held.extend(&rig::holding_arm(false, Kind::Tool, rig::grip(Kind::Tool)));
         let hand_at_rest = Affine::from_ops(&held);
         for step in 1..6 {
             f.now = 1.0 + step as f32 * 0.05;
@@ -805,7 +906,7 @@ mod tests {
         let at = |used: Use, category: Category| {
             let mut h = HandState::default();
             let mut f = frame();
-            (f.category, f.kind, f.used) = (category, Kind::Food, used);
+            (f.category, f.kind, f.used, f.grip) = (category, Kind::Food, used, rig::grip(Kind::Food));
             let out = compose(&cfg, &mut h, &f, &Motion::default());
             let mut item = rig::pose_ops(out.translation, out.rotation);
             item.extend(&rig::item_anchor(false, 0.0, 0.0, used));
@@ -821,7 +922,7 @@ mod tests {
         let pose = |cfg: &Config| {
             let mut h = HandState::default();
             let mut f = frame();
-            (f.category, f.kind) = (Category::Sword, Kind::Sword);
+            (f.category, f.kind, f.grip) = (Category::Sword, Kind::Sword, rig::grip(Kind::Sword));
             let out = compose(cfg, &mut h, &f, &Motion::default());
             let arm = Affine::from_ops(&out.arm.expect("arm")).point([0.0; 3]);
             (out.translation, out.rotation, arm)
@@ -880,6 +981,47 @@ mod tests {
         f.now = 1.1;
         h.observe(&f, 1.0, SWING_SECONDS, true);
         assert_eq!(h.act, Some((Act::Release, 1.1)));
+    }
+
+    #[test]
+    fn a_drawn_bow_has_its_hand_on_the_handle_and_one_on_the_string() {
+        let mut cfg = still();
+        cfg.global[g::ARMS] = 1.0;
+        cfg.global[g::SMOOTH] = 0.0;
+        for left in [false, true] {
+            let (mut h, mut f) = (HandState::default(), frame());
+            (f.category, f.kind, f.grip, f.left) = (Category::Bow, Kind::Bow, rig::grip(Kind::Bow), left);
+            f.used = Use::Bow { ticks: 20.0 };
+            let mut out = compose(&cfg, &mut h, &f, &Motion::default());
+            for i in 1..60 {
+                f.now = 1.0 + i as f32 / 30.0;
+                out = compose(&cfg, &mut h, &f, &Motion::default());
+            }
+            let s = if left { -1.0 } else { 1.0 };
+            // Where the handle is drawn: the mod's pose over the game's own.
+            let want = Affine::from_ops(&rig::pose_ops(out.translation, out.rotation))
+                .point(rig::use_point(left, 0.0, 0.0, f.used, [s * f.grip[0], f.grip[1], f.grip[2]]));
+            // The hand end of the arm, a little short of the arm's far face.
+            let hand_end = [s * -6.0 / 16.0, 11.0 / 16.0, 0.0];
+            let got = Affine::from_ops(&out.arm.expect("bow arm")).point(hand_end);
+            assert!((0..3).all(|i| (want[i] - got[i]).abs() < 0.03), "{left}: {want:?} {got:?}");
+            assert!(out.other.is_some());
+        }
+    }
+
+    #[test]
+    fn a_second_hand_loads_the_crossbow_and_steadies_it() {
+        let mut cfg = still();
+        cfg.global[g::ARMS] = 1.0;
+        let (mut h, mut f) = (HandState::default(), frame());
+        (f.category, f.kind, f.grip) = (Category::Crossbow, Kind::Crossbow, rig::grip(Kind::Crossbow));
+        assert!(compose(&cfg, &mut h, &f, &Motion::default()).other.is_none());
+        for used in [Use::Crossbow { ticks: 2.0 }, Use::Crossbow { ticks: 20.0 }, Use::Charged] {
+            f.used = used;
+            f.charged = used == Use::Charged;
+            f.now += 0.05;
+            assert!(compose(&cfg, &mut h, &f, &Motion::default()).other.is_some(), "{used:?}");
+        }
     }
 
     #[test]
