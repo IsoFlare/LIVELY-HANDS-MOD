@@ -1,0 +1,920 @@
+//! The animation engine: per-hand timelines and the final pose. No game types.
+use crate::config::{g, p, Category, Config};
+use crate::math::Affine;
+use crate::moves::{self, Pose};
+use crate::rig::{self, Kind, Motion, Op, Ops, Strength, Use, V};
+
+const PI: f32 = std::f32::consts::PI;
+
+/// A one-off motion started by something the player did.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Act {
+    Release,
+    Fire,
+    Throw,
+    Cast,
+    Reel,
+    Raise,
+}
+
+impl Act {
+    fn seconds(self) -> f32 {
+        match self {
+            Act::Release | Act::Fire => 0.35,
+            Act::Raise => 0.3,
+            Act::Throw => 0.4,
+            Act::Cast => 0.45,
+            Act::Reel => 0.4,
+        }
+    }
+}
+
+/// What one hand is doing this frame.
+#[derive(Clone, Copy, Debug)]
+pub struct Frame {
+    pub now: f32,
+    pub left: bool,
+    /// 0 main, 1 off.
+    pub hand: usize,
+    pub category: Category,
+    pub kind: Kind,
+    pub used: Use,
+    /// False for poses the mod does not rebuild (spears, spyglass): only offsets apply.
+    pub known_pose: bool,
+    pub attack: f32,
+    pub equip: f32,
+    /// Identifies the item, so switching can be seen.
+    pub item: u64,
+    pub empty: bool,
+    pub charged: bool,
+    pub breaking: bool,
+    /// A fishing rod's hook: whether one is out and whether it is biting.
+    pub rod: Option<(bool, bool)>,
+    /// The settings screen asked for a swing.
+    pub poke: bool,
+    /// The settings screen's item switch: 0 up, 1 lowered.
+    pub lower: f32,
+    /// How far the main hand is through its swing, so the other can react.
+    pub other_swing: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HandState {
+    seen: bool,
+    last_now: f32,
+    item: u64,
+    used: Option<Use>,
+    charged: bool,
+    hook: bool,
+    attack: f32,
+    swing_at: Option<f32>,
+    /// Seconds the current swing lasts.
+    swing_length: f32,
+    /// Which move of the combo this swing is, and when the last one began.
+    step: u32,
+    last_swing: Option<f32>,
+    /// Where the swing is now, and where the current one took over from.
+    pose: Pose,
+    from: Pose,
+    /// Whether the current swing is a bare-handed punch.
+    punch: bool,
+    blocking: bool,
+    act: Option<(Act, f32)>,
+    switch_at: Option<f32>,
+    busy: f32,
+    motion_t: V,
+    motion_r: V,
+    speed_t: V,
+    speed_r: V,
+}
+
+/// The game's swing takes six ticks.
+const SWING_SECONDS: f32 = 0.3;
+/// The mod's moves are longer, for the wind up and follow through.
+const MOVE_SECONDS: f32 = 0.42;
+const PUNCH_SECONDS: f32 = 0.36;
+/// A pause this long starts the combo again.
+const COMBO_SECONDS: f32 = 1.1;
+
+impl HandState {
+    fn observe(&mut self, f: &Frame, swing_speed: f32, seconds: f32, combo: bool) {
+        let same = self.seen && self.item == f.item;
+        if self.seen && !same {
+            self.switch_at = Some(f.now);
+            self.act = None;
+            self.swing_at = None;
+            (self.pose, self.from, self.step) = (moves::REST, moves::REST, 0);
+        }
+        if same {
+            if f.used == Use::Block && !self.blocking {
+                self.act = Some((Act::Raise, f.now));
+            }
+            match (self.used, f.used) {
+                (Some(Use::Bow { ticks }), Use::None) if ticks > 3.0 => self.act = Some((Act::Release, f.now)),
+                (Some(Use::Trident { ticks }), Use::None) if ticks > 8.0 => self.act = Some((Act::Throw, f.now)),
+                _ => {}
+            }
+            if self.charged && !f.charged {
+                self.act = Some((Act::Fire, f.now));
+            }
+            if let Some((out, _)) = f.rod {
+                if out != self.hook {
+                    self.act = Some((if out { Act::Cast } else { Act::Reel }, f.now));
+                }
+            }
+        }
+        // A new swing starts when progress leaves zero or jumps back. A slowed
+        // swing finishes before the next one, so it never snaps.
+        let started = f.attack > 0.0 && (self.attack <= 0.0 || f.attack < self.attack - 0.3);
+        let speed = swing_speed.max(0.1);
+        if self.swing_at.is_some_and(|at| f.now - at >= self.swing_length / speed || f.now < at) {
+            self.swing_at = None;
+            self.pose = moves::REST;
+        }
+        // The next blow may take over once this one has landed; the game's own
+        // swing always plays out, so it never snaps.
+        let free = self.swing_at.is_none()
+            || self.swing_length > SWING_SECONDS && self.swing(f.now, speed) >= moves::CHAIN;
+        if (started || f.poke) && free {
+            let chained = combo && self.last_swing.is_some_and(|at| f.now - at < COMBO_SECONDS);
+            self.step = if chained { self.step.wrapping_add(1) } else { 0 };
+            (self.from, self.last_swing) = (self.pose, Some(f.now));
+            (self.swing_at, self.swing_length, self.punch) = (Some(f.now), seconds, f.empty);
+        }
+        self.blocking = f.used == Use::Block;
+        self.seen = true;
+        self.item = f.item;
+        self.used = Some(f.used);
+        self.charged = f.charged;
+        self.hook = f.rod.is_some_and(|r| r.0);
+        self.attack = f.attack;
+    }
+
+    /// 0..1 through the mod's swing, or 0 at rest.
+    fn swing(&self, now: f32, speed: f32) -> f32 {
+        self.swing_at
+            .map_or(0.0, |at| ((now - at) * speed / self.swing_length.max(0.05)).clamp(0.0, 1.0))
+    }
+
+    /// For the other hand: how far through a swing, ignoring speed settings.
+    pub fn swinging(&self, now: f32) -> f32 {
+        self.swing(now, 1.0)
+    }
+}
+
+fn smooth_step(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// Wind back, snap through, bite, spring home: 0, -0.35, 1.12, 1, 0.
+fn strike(u: f32) -> f32 {
+    if u < 0.18 {
+        -0.35 * smooth_step(u / 0.18)
+    } else if u < 0.40 {
+        // Speeds up all the way into the hit.
+        let x = (u - 0.18) / 0.22;
+        -0.35 + 1.47 * x * x
+    } else if u < 0.56 {
+        1.12 - 0.12 * smooth_step((u - 0.40) / 0.16)
+    } else {
+        let x = ((u - 0.56) / 0.44).min(1.0);
+        1.0 - smooth_step(x) - 0.10 * (x * PI).sin() * x
+    }
+}
+
+/// The shudder as a blow lands.
+fn impact(u: f32) -> f32 {
+    let d = (u - moves::HIT) / 0.22;
+    if (0.0..1.0).contains(&d) { (d * PI * 5.0).sin() * (1.0 - d) } else { 0.0 }
+}
+
+/// The item anchor moved by a swing pose, turned about the grip.
+pub fn swing_anchor(left: bool, equip: f32, pose: Pose, k: f32, grip: V) -> Affine {
+    let s = if left { -1.0 } else { 1.0 };
+    let base = [s * 0.56, -0.52 - equip * 0.6, -0.72];
+    let (t, r) = pose;
+    let pivot = [base[0] + grip[0] * s, base[1] + grip[1], base[2] + grip[2]];
+    let mut o = Ops::default();
+    o.push(Op::T([s * t[0] * k, t[1] * k, t[2] * k]))
+        .push(Op::T(pivot))
+        .push(Op::Rx(r[0] * k))
+        .push(Op::Ry(s * r[1] * k))
+        .push(Op::Rz(s * r[2] * k))
+        .push(Op::T([-pivot[0], -pivot[1], -pivot[2]]))
+        .push(Op::T(base));
+    Affine::from_ops(&o)
+}
+
+/// The game's swing with its angle scaled.
+fn game_swing(left: bool, equip: f32, u: f32, k: f32) -> Affine {
+    let s = if left { -1.0 } else { 1.0 };
+    let root = u.max(0.0).sqrt();
+    let mut o = Ops::default();
+    o.push(Op::T([s * 0.56, -0.52 - equip * 0.6, -0.72]))
+        .push(Op::T([
+            s * -0.4 * (root * PI).sin() * k,
+            0.2 * (root * PI * 2.0).sin() * k,
+            -0.2 * (u * PI).sin() * k,
+        ]))
+        .push(Op::Ry(s * (45.0 - (u * u * PI).sin() * 20.0 * k)))
+        .push(Op::Rz(s * (root * PI).sin() * -20.0 * k))
+        .push(Op::Rx((root * PI).sin() * -80.0 * k))
+        .push(Op::Ry(s * -45.0));
+    Affine::from_ops(&o)
+}
+
+/// A bare arm moved by a punch, turned about the fist.
+fn punched(left: bool, equip: f32, pose: Pose) -> Affine {
+    let s = if left { -1.0 } else { 1.0 };
+    let fist = [s * 0.42, -0.36 - equip * 0.6, -0.80];
+    let (t, r) = pose;
+    let mut o = Ops::default();
+    o.push(Op::T([s * t[0], t[1], t[2]]))
+        .push(Op::T(fist))
+        .push(Op::Rx(r[0]))
+        .push(Op::Ry(s * r[1]))
+        .push(Op::Rz(s * r[2]))
+        .push(Op::T([-fist[0], -fist[1], -fist[2]]));
+    o.extend(&rig::bare_arm(left, equip, 0.0));
+    Affine::from_ops(&o)
+}
+
+/// The other fist, up from below, on every second punch of a combo.
+pub fn off_fist(cfg: &Config, main: &HandState, now: f32, left: bool) -> Option<Ops> {
+    if !main.punch || main.step % 2 == 0 {
+        return None;
+    }
+    let profile = &cfg.profiles[Category::Other as usize];
+    let u = main.swing(now, cfg.global[g::SWING_SPEED] * profile[p::SPEED]);
+    if u <= 0.0 || u >= 1.0 {
+        return None;
+    }
+    let mv = &moves::PUNCH[(main.step / 2) as usize % moves::PUNCH.len()];
+    let (mut t, r) = moves::sample(mv, moves::REST, u);
+    let k = cfg.global[g::SWING_ANGLE];
+    t = [t[0] * k, t[1] * k, t[2] * k];
+    let up = smooth_step(u / 0.2) * smooth_step((1.0 - u) / 0.3);
+    t[1] -= (1.0 - up) * 0.7;
+    // The fist is mirrored for its side; the hand's own placement is not.
+    let place = &cfg.hands[1];
+    let s = if left { -1.0 } else { 1.0 };
+    t[0] += s * place[0];
+    t[1] += place[1];
+    t[2] -= place[2];
+    let (t, r, scale) = punched(left, 0.0, (t, r)).then(Affine::from_ops(&rig::bare_arm(left, 0.0, 0.0)).inverse()).parts();
+    let mut o = rig::pose_ops(t, r);
+    o.push(Op::S([scale; 3]));
+    o.extend(&rig::bare_arm(left, 0.0, 0.0));
+    Some(o)
+}
+
+/// Extra movement for this kind of item and for one-off actions.
+fn item_motion(f: &Frame, hand: &HandState, time: f32, amount: f32, actions: f32) -> (V, V) {
+    let s = if f.left { -1.0 } else { 1.0 };
+    let mut t = [0.0f32; 3];
+    let mut r = [0.0f32; 3];
+    let wave = |rate: f32| (time * rate).sin();
+    let calm = (1.0 - hand.busy) * amount;
+    match f.category {
+        Category::Sword => {
+            r[2] += s * wave(1.3) * 1.8 * calm;
+            r[0] += wave(0.9) * 1.2 * calm;
+        }
+        Category::Axe | Category::Pickaxe => {
+            t[1] += wave(1.2) * 0.008 * calm;
+            r[0] += wave(1.2) * 1.6 * calm;
+        }
+        Category::Shovel | Category::Hoe => r[1] += wave(1.1) * 2.0 * calm,
+        Category::Bow | Category::Crossbow => r[1] += s * wave(1.0) * 1.5 * calm,
+        Category::Shield => t[1] += wave(0.9) * 0.012 * calm,
+        Category::Trident => r[2] += s * wave(1.0) * 2.5 * calm,
+        Category::Food => t[1] += wave(2.2).max(0.0).powi(6) * 0.025 * calm,
+        Category::Potion => {
+            r[2] += wave(2.6) * 3.0 * calm;
+            r[0] += (time * 2.1).cos() * 1.5 * calm;
+        }
+        Category::Block => r[1] += wave(0.8) * 2.5 * calm,
+        Category::Other => r[1] += wave(1.4) * 1.0 * calm,
+    }
+    if f.kind == Kind::Torch {
+        t[0] += wave(7.0) * wave(4.3) * 0.004 * calm;
+    }
+
+    // Held uses.
+    match f.used {
+        Use::Eat { time: left, duration } if f.category == Category::Potion => {
+            let done = 1.0 - (left / duration.max(1.0)).clamp(0.0, 1.0);
+            // Lifted a little and tipped, so the bottle stays in view.
+            let tip = smooth_step(done * 2.0) * actions;
+            t[1] += 0.09 * tip;
+            r[0] += 7.0 * tip;
+            r[2] += s * 12.0 * tip;
+        }
+        Use::Eat { .. } => {
+            r[2] += s * wave(16.0) * 4.0 * actions;
+            // A tug with every bite.
+            let bite = wave(8.0).max(0.0).powi(4) * actions;
+            r[0] += bite * 9.0;
+            t[2] += bite * 0.05;
+        }
+        Use::Bow { ticks } if ticks >= 20.0 => {
+            t[0] += wave(31.0) * 0.003 * actions;
+            t[1] += wave(27.0) * 0.003 * actions;
+        }
+        Use::Crossbow { ticks } => {
+            let crank = (ticks * 0.9).sin();
+            t[1] += crank * 0.015 * actions;
+            r[0] += crank * 4.0 * actions;
+        }
+        Use::Block => {
+            r[2] += s * -10.0 * hand.busy * actions;
+            t[1] += 0.06 * hand.busy * actions;
+            t[0] += s * -0.08 * hand.busy * actions;
+        }
+        Use::Trident { ticks } => t[2] += 0.08 * (ticks / 10.0).min(1.0) * actions,
+        _ => {}
+    }
+
+    if let Some((act, at)) = hand.act {
+        let u = (f.now - at) / act.seconds();
+        if (0.0..1.0).contains(&u) {
+            let kick = (u * PI).sin() * (1.0 - u) * actions;
+            match act {
+                // The shield is shoved out as it comes up.
+                Act::Raise => {
+                    t[2] -= 0.22 * kick;
+                    r[0] -= 12.0 * kick;
+                }
+                Act::Release => {
+                    t[2] += 0.20 * kick;
+                    r[0] += 14.0 * kick;
+                }
+                Act::Fire => {
+                    t[2] += 0.28 * kick;
+                    t[1] += 0.10 * kick;
+                    r[0] += 26.0 * kick;
+                }
+                Act::Throw => {
+                    t[2] -= 0.55 * kick;
+                    r[0] -= 45.0 * kick;
+                }
+                Act::Cast => {
+                    let w = strike(u) * actions;
+                    r[0] -= 48.0 * w;
+                    t[2] -= 0.18 * w;
+                }
+                Act::Reel => {
+                    r[0] += 42.0 * kick;
+                    t[1] += 0.14 * kick;
+                    t[2] += 0.12 * kick;
+                }
+            }
+        }
+    }
+    if f.rod.is_some_and(|r| r.1) {
+        r[0] += wave(38.0) * 7.0 * actions;
+        t[1] += wave(29.0) * 0.015 * actions;
+    }
+    // Mining: a knock as each blow lands.
+    if f.breaking {
+        let jolt = (time * 34.0).sin() * (f.attack * PI).sin().max(0.0);
+        t[0] += jolt * 0.006 * actions;
+        t[1] += jolt * 0.010 * actions;
+    }
+    (t, r)
+}
+
+/// The flourish as a newly drawn item rises.
+fn switch_motion(f: &Frame, k: f32) -> (V, V) {
+    let s = if f.left { -1.0 } else { 1.0 };
+    let e = (f.equip + f.lower).clamp(0.0, 1.0) * k;
+    let (t, r): (V, V) = match f.category {
+        Category::Sword => ([0.0, 0.0, 0.0], [-55.0, 0.0, s * 70.0]),
+        Category::Axe | Category::Pickaxe => ([0.0, 0.0, 0.0], [40.0, 0.0, s * 35.0]),
+        Category::Bow | Category::Crossbow | Category::Trident => ([0.0, 0.0, 0.1], [0.0, s * 55.0, s * 20.0]),
+        Category::Shield => ([0.2, 0.0, 0.0], [0.0, s * -45.0, 0.0]),
+        Category::Block => ([0.0, 0.0, 0.0], [0.0, s * 90.0, 0.0]),
+        _ => ([0.0, 0.0, 0.0], [-18.0, 0.0, s * 30.0]),
+    };
+    ([s * t[0] * e, t[1] * e, t[2] * e], [r[0] * e, r[1] * e, r[2] * e])
+}
+
+pub struct Out {
+    /// What the game's hand pose is set to.
+    pub translation: V,
+    pub rotation: V,
+    pub scale: f32,
+    /// Where the arm under a held item is drawn, in view space.
+    pub arm: Option<Ops>,
+    /// The free hand's arm, when an action needs both.
+    pub other: Option<Ops>,
+}
+
+/// Builds one hand's pose for this frame.
+pub fn compose(cfg: &Config, hand: &mut HandState, f: &Frame, motion: &Motion) -> Out {
+    let gl = &cfg.global;
+    let profile = &cfg.profiles[f.category as usize];
+    let place = &cfg.hands[f.hand];
+    let s = if f.left { -1.0 } else { 1.0 };
+
+    let dt = if hand.seen { (f.now - hand.last_now).clamp(0.0, 0.1) } else { 0.0 };
+    hand.last_now = f.now;
+    let speed = gl[g::SPEED];
+    let swing_speed = gl[g::SWING_SPEED] * profile[p::SPEED];
+    // Placing is for placing: mining with a block in hand punches as usual.
+    let mut style = profile[p::STYLE] as usize;
+    if style == 7 && f.breaking {
+        style = 0;
+    }
+    let seconds = if f.empty { PUNCH_SECONDS } else if style == 0 { SWING_SECONDS } else { MOVE_SECONDS };
+    hand.observe(f, swing_speed, seconds, gl[g::COMBO] > 0.5);
+
+    // Frame-rate independent blends.
+    let toward = |rate: f32| 1.0 - (-dt * rate).exp();
+    let busy_target = if f.used == Use::None || f.used == Use::Charged { 0.0 } else { 1.0 };
+    hand.busy += (busy_target - hand.busy) * toward(12.0 * gl[g::TRANSITION]);
+
+    let mut m = *motion;
+    m.time = f.now * speed;
+    let overall = gl[g::INTENSITY] * profile[p::INTENSITY];
+    let strength = Strength {
+        idle: gl[g::IDLE] * overall,
+        walk: gl[g::WALK] * overall,
+        look: gl[g::LOOK] * overall,
+        jump: gl[g::JUMP] * overall,
+        swing: 0.0,
+    };
+    m.walk_sprint(gl[g::SPRINT] / gl[g::WALK].max(0.01));
+    m.sneak *= gl[g::SNEAK];
+    m.swim *= gl[g::SWIM];
+    m.crawl *= gl[g::SWIM];
+    m.climb *= gl[g::CLIMB];
+
+    let (mut t, mut r) =
+        rig::hand_motion(f.left, f.kind, &m, &strength, 0.0, 0.0, f.used != Use::None && f.used != Use::Charged);
+    let mut add = |dt_: V, dr: V| {
+        for i in 0..3 {
+            t[i] += dt_[i];
+            r[i] += dr[i];
+        }
+    };
+    if !f.empty {
+        let (it, ir) = item_motion(f, hand, m.time, gl[g::IDLE] * overall, gl[g::ACTIONS]);
+        add(it, ir);
+    }
+    // Sprinting pulls the hands in and tips them; gliding sweeps them back.
+    add(
+        [s * -0.03 * m.sprint, -0.04 * m.sprint, 0.0],
+        [-6.0 * m.sprint * overall, s * 8.0 * m.sprint * overall, s * 10.0 * m.sprint * overall],
+    );
+    add([s * 0.10 * m.glide, -0.06 * m.glide, 0.14 * m.glide], [8.0 * m.glide, 0.0, s * -14.0 * m.glide]);
+
+    // Smoothness puts the hands on a spring, so they carry weight and settle
+    // with a small bounce; 0 follows the motion exactly.
+    if dt == 0.0 || gl[g::SMOOTH] <= 0.0 {
+        (hand.motion_t, hand.motion_r) = (t, r);
+        (hand.speed_t, hand.speed_r) = ([0.0; 3], [0.0; 3]);
+    } else {
+        let stiff = 700.0 - 520.0 * gl[g::SMOOTH].min(1.0);
+        let damp = 1.1 * stiff.sqrt();
+        // Short steps keep it stable at any frame rate.
+        let steps = (dt * 120.0).ceil().max(1.0);
+        let h = dt / steps;
+        for _ in 0..steps as u32 {
+            for i in 0..3 {
+                hand.speed_t[i] += ((t[i] - hand.motion_t[i]) * stiff - hand.speed_t[i] * damp) * h;
+                hand.speed_r[i] += ((r[i] - hand.motion_r[i]) * stiff - hand.speed_r[i] * damp) * h;
+                hand.motion_t[i] += hand.speed_t[i] * h;
+                hand.motion_r[i] += hand.speed_r[i] * h;
+            }
+        }
+    }
+    let (mut t, mut r) = (hand.motion_t, hand.motion_r);
+
+    // Switching and hanging items follow the game's own timing, unsmoothed.
+    if !f.empty {
+        let (st, sr) = switch_motion(f, gl[g::SWITCH]);
+        t[1] -= 0.6 * f.lower;
+        for i in 0..3 {
+            t[i] += st[i];
+            r[i] += sr[i];
+        }
+        if f.kind == Kind::Hanging && hand.busy < 0.5 {
+            let sway = rig::pendulum(f.left, &m);
+            r[0] += sway[0] * strength.idle.min(1.5);
+            r[2] += sway[1] * strength.idle.min(1.5);
+        }
+    }
+
+    // Where the user put this hand: item and arm together.
+    let offset = [place[0], place[1], -place[2]];
+    let turn = [place[3], place[4], place[5]];
+    for i in 0..3 {
+        t[i] += offset[i];
+        r[i] += turn[i];
+    }
+    let u = hand.swing(f.now, swing_speed);
+    // The other hand pulls back as the main one strikes.
+    if f.hand == 1 && !f.empty && f.used == Use::None {
+        let pull = (f.other_swing * PI).sin() * gl[g::ACTIONS];
+        t[1] -= 0.04 * pull;
+        t[2] += 0.09 * pull;
+        r[2] += s * 6.0 * pull;
+    }
+    let custom = f.known_pose && !f.empty && f.used == Use::None;
+    // A custom swing shudders as it lands.
+    if custom && style != 0 && style != 7 {
+        t[1] += impact(u) * 0.026 * gl[g::ACTIONS];
+        r[2] += s * impact(u) * 2.5 * gl[g::ACTIONS];
+    }
+    let arms = gl[g::ARMS] > 0.5;
+    if arms && !f.empty && matches!(f.used, Use::None | Use::Charged | Use::Bow { .. }) {
+        let up = rig::hold_offset(f.left, f.kind);
+        for i in 0..3 {
+            t[i] += up[i] * (1.0 - hand.busy * if matches!(f.used, Use::Bow { .. }) { 0.0 } else { 1.0 });
+        }
+    }
+
+    // The grip point is what everything turns and grows about.
+    let grip = rig::grip(f.kind);
+    let base = [s * 0.56, -0.52 - f.equip * 0.6, -0.72];
+    // A held use carries the item elsewhere (to the mouth), so turn it where it is:
+    // turning about the resting grip would swing it off the screen.
+    let pivot = if f.empty {
+        base
+    } else if matches!(f.used, Use::None | Use::Charged) {
+        [base[0] + s * grip[0], base[1] + grip[1], base[2] + grip[2]]
+    } else {
+        Affine::from_ops(&rig::item_anchor(f.left, f.equip, f.attack, f.used)).point([s * grip[0], grip[1], grip[2]])
+    };
+    let hand_scale = gl[g::HAND_SCALE] * place[6];
+    let mut o = Ops::default();
+    o.push(Op::T(t))
+        .push(Op::T(pivot))
+        .push(Op::Rx(r[0]))
+        .push(Op::Ry(r[1]))
+        .push(Op::Rz(r[2]))
+        .push(Op::S([hand_scale; 3]))
+        .push(Op::T([-pivot[0], -pivot[1], -pivot[2]]));
+    let placed = Affine::from_ops(&o);
+
+    // Replace the game's swing with the profile's, when its pose is the plain one.
+    let vanilla = if f.empty {
+        Affine::from_ops(&rig::bare_arm(f.left, f.equip, f.attack))
+    } else {
+        Affine::from_ops(&rig::item_anchor(f.left, f.equip, f.attack, f.used))
+    };
+    let mut core = vanilla;
+    // The forearm turns half as far as the item, or a chop throws it across the view.
+    let mut arm_core = vanilla;
+    if custom {
+        let angle = gl[g::SWING_ANGLE] * profile[p::ANGLE];
+        let half;
+        if style == 0 {
+            core = game_swing(f.left, f.equip, u, angle);
+            half = game_swing(f.left, f.equip, u, angle * 0.5);
+        } else {
+            let list = moves::moves(style);
+            // Digging repeats one stroke; fighting runs through the combo.
+            let step = if f.breaking && style != 1 { 0 } else { hand.step as usize };
+            hand.pose = if hand.swing_at.is_some() {
+                moves::sample(&list[step % list.len()], hand.from, u)
+            } else {
+                moves::REST
+            };
+            core = swing_anchor(f.left, f.equip, hand.pose, angle, grip);
+            half = swing_anchor(f.left, f.equip, hand.pose, angle * 0.5, grip);
+        }
+        let at = [s * grip[0], grip[1], grip[2]];
+        let (held, loose) = (core.point(at), half.point(at));
+        arm_core = half;
+        // Moved so the hand stays where the grip is.
+        arm_core.t = std::array::from_fn(|i| arm_core.t[i] + held[i] - loose[i]);
+    }
+
+    // The category's settings move the item alone; the arm has its own. Both
+    // turn and grow about the grip, wherever the swing has taken it.
+    let grip_now = core.point([s * grip[0], grip[1], grip[2]]);
+    let adjust = |v: &[f32; 7]| {
+        let mut o = Ops::default();
+        o.push(Op::T([v[0], v[1], -v[2]]))
+            .push(Op::T(grip_now))
+            .push(Op::Rx(v[3]))
+            .push(Op::Ry(v[4]))
+            .push(Op::Rz(v[5]))
+            .push(Op::S([v[6]; 3]))
+            .push(Op::T([-grip_now[0], -grip_now[1], -grip_now[2]]));
+        Affine::from_ops(&o)
+    };
+    // Bare hands: the game draws its own swing, so replace it with a punch.
+    if f.empty && f.hand == 0 && f.known_pose {
+        // Every second punch belongs to the other fist: this one draws back.
+        hand.pose = if hand.swing_at.is_none() {
+            moves::REST
+        } else if hand.step % 2 == 0 || gl[g::ARMS] <= 0.5 || motion.swim.max(motion.crawl).max(motion.climb) > 0.05 {
+            moves::sample(&moves::PUNCH[(hand.step / 2) as usize % 2], hand.from, u)
+        } else {
+            let pull = (u * PI).sin();
+            ([0.08 * pull, -0.08 * pull, 0.10 * pull], [0.0, -8.0 * pull, -6.0 * pull])
+        };
+        let k = gl[g::SWING_ANGLE];
+        let (pt, pr) = hand.pose;
+        core = punched(f.left, f.equip, ([pt[0] * k, pt[1] * k, pt[2] * k], pr));
+    }
+    let swapped = if f.empty && f.hand != 0 { Affine::IDENTITY } else { core.then(vanilla.inverse()) };
+    let item = if f.empty {
+        placed
+    } else {
+        placed.then(adjust(&std::array::from_fn(|i| profile[i])))
+    };
+    let (translation, rotation, scale) = item.then(swapped).parts();
+
+    // A drawn bow comes close to the eye, where a full arm would fill the view.
+    let slim = if matches!(f.used, Use::Bow { .. }) { 0.7 } else { 1.0 };
+    let arm = (arms && !f.empty && f.known_pose).then(|| {
+        let (t, r, k) = placed.then(adjust(&cfg.arms[f.hand])).then(arm_core).parts();
+        let mut list = Ops::default();
+        list.push(Op::T(t))
+            .push(Op::Rx(r[0]))
+            .push(Op::Ry(r[1]))
+            .push(Op::Rz(r[2]))
+            .push(Op::S([k; 3]));
+        let size = [gl[g::ARM_X] * slim, gl[g::ARM_Y], gl[g::ARM_Z] * slim];
+        list.extend(&rig::sized(&rig::holding_arm(f.left, f.kind), size));
+        list
+    });
+    // Drawing a bow: the free hand takes the string and pulls it back.
+    let other = match f.used {
+        Use::Bow { ticks } if arms && !f.empty => {
+            let pull = (ticks / 20.0).min(1.0);
+            let nock = rig::flat_point(8.0 + 3.0 * pull, 8.0 - 3.0 * pull);
+            let near = item.then(vanilla).point([s * nock[0], nock[1], nock[2]]);
+            // Further along the same line of sight: the same spot on screen,
+            // without the arm looming.
+            let at = [near[0] * 1.8, near[1] * 1.8, near[2] * 1.8];
+            // Up from below, as a hand at the string does.
+            let size = [gl[g::ARM_X] * slim, gl[g::ARM_Y], gl[g::ARM_Z] * slim];
+            Some(rig::sized(&rig::arm_angled(!f.left, at, -12.0, -30.0), size))
+        }
+        _ => None,
+    };
+    Out { translation, rotation, scale, arm, other }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame() -> Frame {
+        Frame {
+            now: 1.0,
+            left: false,
+            hand: 0,
+            category: Category::Other,
+            kind: Kind::Generic,
+            used: Use::None,
+            known_pose: true,
+            attack: 0.0,
+            equip: 0.0,
+            item: 1,
+            empty: false,
+            charged: false,
+            breaking: false,
+            rod: None,
+            poke: false,
+            lower: 0.0,
+            other_swing: 0.0,
+        }
+    }
+
+    fn still() -> Config {
+        let mut c = Config::default();
+        for i in [g::IDLE, g::WALK, g::SPRINT, g::LOOK, g::JUMP, g::SWITCH] {
+            c.global[i] = 0.0;
+        }
+        c.global[g::ARMS] = 0.0;
+        c
+    }
+
+    #[test]
+    fn with_everything_off_the_game_pose_is_untouched() {
+        let mut cfg = still();
+        cfg.profiles[Category::Other as usize][p::STYLE] = 0.0;
+        for attack in [0.0, 0.3, 0.8] {
+            let mut h = HandState::default();
+            let mut f = frame();
+            compose(&cfg, &mut h, &f, &Motion::default());
+            // Game style at normal speed: the mod's clock matches the game's.
+            f.attack = 0.01;
+            compose(&cfg, &mut h, &f, &Motion::default());
+            f.now += attack * SWING_SECONDS;
+            f.attack = if attack == 0.0 { 0.01 } else { attack };
+            let out = compose(&cfg, &mut h, &f, &Motion::default());
+            if attack > 0.0 {
+                assert!(out.translation.iter().all(|v| v.abs() < 0.02), "{:?}", out.translation);
+                assert!(out.rotation.iter().all(|v| v.abs() < 2.0), "{:?}", out.rotation);
+                assert!((out.scale - 1.0).abs() < 1e-3);
+            }
+        }
+    }
+
+    #[test]
+    fn resting_poses_match_the_game() {
+        let rest = game_swing(false, 0.0, 0.0, 1.0);
+        for a in [swing_anchor(false, 0.0, moves::REST, 1.0, [0.07, -0.13, 0.11]), game_swing(false, 0.0, 1.0, 1.0)] {
+            for p in [[0.0; 3], [0.2, 0.3, 0.1]] {
+                let (x, y) = (a.point(p), rest.point(p));
+                assert!((0..3).all(|i| (x[i] - y[i]).abs() < 1e-3), "{x:?} {y:?}");
+            }
+        }
+    }
+
+    fn hit(h: &mut HandState, f: &mut Frame, now: f32) {
+        (f.now, f.poke) = (now, true);
+        h.observe(f, 1.0, MOVE_SECONDS, true);
+        f.poke = false;
+    }
+
+    #[test]
+    fn quick_blows_chain_and_a_pause_starts_again() {
+        let (mut h, mut f) = (HandState::default(), frame());
+        hit(&mut h, &mut f, 1.0);
+        hit(&mut h, &mut f, 1.05);
+        assert_eq!(h.step, 0, "too early to take over");
+        hit(&mut h, &mut f, 1.3);
+        assert_eq!(h.step, 1);
+        hit(&mut h, &mut f, 1.7);
+        assert_eq!(h.step, 2);
+        hit(&mut h, &mut f, 4.0);
+        assert_eq!(h.step, 0);
+    }
+
+    #[test]
+    fn every_second_bare_punch_uses_the_other_fist() {
+        let cfg = still();
+        let (mut h, mut f) = (HandState::default(), frame());
+        f.empty = true;
+        let at = |h: &mut HandState, f: &mut Frame, now: f32, poke: bool| {
+            (f.now, f.poke) = (now, poke);
+            compose(&cfg, h, f, &Motion::default());
+        };
+        at(&mut h, &mut f, 1.0, true);
+        assert!(off_fist(&cfg, &h, 1.1, true).is_none());
+        at(&mut h, &mut f, 1.3, true);
+        assert!(off_fist(&cfg, &h, 1.4, true).is_some());
+        assert!(off_fist(&cfg, &h, 2.5, true).is_none());
+        f.empty = false;
+        at(&mut h, &mut f, 1.45, false);
+        f.item = 2;
+        at(&mut h, &mut f, 1.5, false);
+        assert!(off_fist(&cfg, &h, 1.55, true).is_none());
+    }
+
+    #[test]
+    fn the_hand_stays_on_the_grip_through_a_swing() {
+        let mut cfg = still();
+        cfg.global[g::ARMS] = 1.0;
+        cfg.global[g::SMOOTH] = 0.0;
+        let mut h = HandState::default();
+        let mut f = frame();
+        (f.category, f.kind, f.poke) = (Category::Pickaxe, Kind::Tool, true);
+        compose(&cfg, &mut h, &f, &Motion::default());
+        f.poke = false;
+        let grip = rig::grip(Kind::Tool);
+        let mut held = Ops::default();
+        held.extend(&rig::holding_arm(false, Kind::Tool));
+        let hand_at_rest = Affine::from_ops(&held);
+        for step in 1..6 {
+            f.now = 1.0 + step as f32 * 0.05;
+            let out = compose(&cfg, &mut h, &f, &Motion::default());
+            let mut item = rig::pose_ops(out.translation, out.rotation);
+            item.extend(&rig::item_anchor(false, 0.0, 0.0, Use::None));
+            let want = Affine::from_ops(&item).point(grip);
+            let arm = Affine::from_ops(&out.arm.expect("arm"));
+            let got = arm.then(hand_at_rest.inverse()).point(grip);
+            assert!((0..3).all(|i| (want[i] - got[i]).abs() < 0.06), "step {step}: {want:?} {got:?}");
+        }
+    }
+
+    #[test]
+    fn drinking_tips_the_bottle_without_moving_the_grip() {
+        let mut cfg = still();
+        cfg.global[g::SMOOTH] = 0.0;
+        let grip = rig::grip(Kind::Food);
+        let at = |used: Use, category: Category| {
+            let mut h = HandState::default();
+            let mut f = frame();
+            (f.category, f.kind, f.used) = (category, Kind::Food, used);
+            let out = compose(&cfg, &mut h, &f, &Motion::default());
+            let mut item = rig::pose_ops(out.translation, out.rotation);
+            item.extend(&rig::item_anchor(false, 0.0, 0.0, used));
+            Affine::from_ops(&item).point(grip)
+        };
+        let drink = Use::Eat { time: 8.0, duration: 32.0 };
+        let (potion, plain) = (at(drink, Category::Potion), at(drink, Category::Other));
+        assert!(potion[1] >= plain[1] && (potion[0] - plain[0]).abs() < 0.03, "{potion:?} {plain:?}");
+    }
+
+    #[test]
+    fn item_settings_leave_the_arm_alone_and_arm_settings_leave_the_item() {
+        let pose = |cfg: &Config| {
+            let mut h = HandState::default();
+            let mut f = frame();
+            (f.category, f.kind) = (Category::Sword, Kind::Sword);
+            let out = compose(cfg, &mut h, &f, &Motion::default());
+            let arm = Affine::from_ops(&out.arm.expect("arm")).point([0.0; 3]);
+            (out.translation, out.rotation, arm)
+        };
+        let mut base = still();
+        base.global[g::ARMS] = 1.0;
+        let plain = pose(&base);
+        let mut item = base.clone();
+        item.profiles[Category::Sword as usize][0] = 0.3;
+        item.profiles[Category::Sword as usize][4] = 40.0;
+        let moved = pose(&item);
+        assert!(moved.0 != plain.0 && moved.1 != plain.1);
+        assert!((0..3).all(|i| (moved.2[i] - plain.2[i]).abs() < 1e-4));
+        let mut arm = base.clone();
+        arm.arms[0][1] = 0.2;
+        let moved = pose(&arm);
+        assert!((moved.2[1] - plain.2[1] - 0.2).abs() < 1e-3);
+        assert!((0..3).all(|i| (moved.0[i] - plain.0[i]).abs() < 1e-4));
+    }
+
+    #[test]
+    fn the_strike_starts_and_ends_at_rest_without_jumps() {
+        let mut last = strike(0.0);
+        for i in 1..=1000 {
+            let v = strike(i as f32 / 1000.0);
+            assert!((v - last).abs() < 0.02, "jump at {i}");
+            last = v;
+        }
+        assert!(strike(0.0).abs() < 1e-5 && last.abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_slowed_swing_is_not_restarted_part_way() {
+        let mut h = HandState::default();
+        let mut f = frame();
+        h.observe(&f, 0.5, SWING_SECONDS, true);
+        f.attack = 0.2;
+        f.now = 2.0;
+        h.observe(&f, 0.5, SWING_SECONDS, true);
+        f.attack = 0.0;
+        f.now = 2.3;
+        h.observe(&f, 0.5, SWING_SECONDS, true);
+        f.attack = 0.1;
+        f.now = 2.4;
+        h.observe(&f, 0.5, SWING_SECONDS, true);
+        assert!((h.swing(2.4, 0.5) - 2.0 / 3.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn letting_go_of_a_bow_recoils() {
+        let mut h = HandState::default();
+        let mut f = frame();
+        f.used = Use::Bow { ticks: 20.0 };
+        h.observe(&f, 1.0, SWING_SECONDS, true);
+        f.used = Use::None;
+        f.now = 1.1;
+        h.observe(&f, 1.0, SWING_SECONDS, true);
+        assert_eq!(h.act, Some((Act::Release, 1.1)));
+    }
+
+    #[test]
+    fn switching_items_does_not_fire_a_crossbow() {
+        let mut h = HandState::default();
+        let mut f = frame();
+        f.charged = true;
+        h.observe(&f, 1.0, SWING_SECONDS, true);
+        f.charged = false;
+        f.item = 2;
+        h.observe(&f, 1.0, SWING_SECONDS, true);
+        assert_eq!(h.act, None);
+    }
+
+    #[test]
+    fn every_pose_stays_finite_and_on_screen() {
+        let cfg = Config::preset(2);
+        let uses = [Use::None, Use::Eat { time: 10.0, duration: 32.0 }, Use::Bow { ticks: 25.0 },
+            Use::Crossbow { ticks: 10.0 }, Use::Block, Use::Trident { ticks: 12.0 },
+            Use::Brush { remaining: 25.0, partial: 0.5 }, Use::Charged];
+        for (c, ..) in crate::config::CATEGORIES {
+            for used in uses {
+                for left in [false, true] {
+                    let mut h = HandState::default();
+                    let mut f = frame();
+                    (f.category, f.used, f.left) = (c, used, left);
+                    let m = Motion { speed: 1.6, sprint: 1.0, stride: 1.0, lift: 0.5, ..Motion::default() };
+                    compose(&cfg, &mut h, &f, &m);
+                    f.now += 0.05;
+                    f.attack = 0.5;
+                    let out = compose(&cfg, &mut h, &f, &m);
+                    assert!(out.translation.iter().all(|v| v.is_finite() && v.abs() < 4.0), "{c:?} {used:?} {:?}", out.translation);
+                    assert!(out.rotation.iter().all(|v| v.is_finite()));
+                }
+            }
+        }
+    }
+}

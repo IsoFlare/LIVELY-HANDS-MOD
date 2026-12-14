@@ -1,21 +1,49 @@
-MIT License
+Lively Hands - All Rights Reserved License
 
-Copyright (c) 2026 IsoFlare
+Copyright (c) 2026 IsoFlare. All rights reserved.
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+"Lively Hands" (the "Software") includes its source code, compiled .smod
+files, assets, logo, name and documentation. The Software is created by
+IsoFlare, built with Claude (Anthropic) as an AI coding partner. IsoFlare is
+the owner and author of the Software.
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+1. PERMITTED USE
+   You may, free of charge:
+   a) download the Software from this repository;
+   b) install and run it for your own personal, non-commercial use;
+   c) test it and report bugs or give feedback to the author;
+   d) read the source code in this repository for reference.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+2. PROHIBITED WITHOUT WRITTEN PERMISSION
+   Without prior written permission from IsoFlare you may NOT:
+   a) copy, re-upload, mirror or redistribute the Software, in whole or in
+      part, on any website, mod platform, server, modpack or file host;
+   b) sell, rent, sublicense or otherwise commercially exploit the Software;
+   c) modify the Software, or create derivative works, forks that are
+      republished, ports, remakes, or "recreations" based on its source code,
+      structure, assets or logo;
+   d) remove or change the copyright notice, author credit or this license;
+   e) present the Software, or any copy or derivative of it, as your own work;
+   f) use the name "Lively Hands" or its logo for another project.
+
+3. BETA SOFTWARE
+   The Software is in beta testing and is still under development. It may
+   contain bugs and may change or be removed at any time.
+
+4. NO WARRANTY
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO MERCHANTABILITY, FITNESS FOR A
+   PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHOR BE
+   LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY ARISING FROM THE USE OF
+   THE SOFTWARE.
+
+5. TERMINATION
+   Any use that breaks these terms ends your permission to use the Software.
+
+6. PERMISSION REQUESTS
+   To ask for permission (modpacks, videos, translations, contributions),
+   open an issue at https://github.com/IsoFlare/LIVELY-HANDS-MOD/issues
+
+Nothing in this license transfers any ownership of the Software to you.
+Contributions you voluntarily submit (bug reports, suggestions) may be used
+by the author without obligation to you.

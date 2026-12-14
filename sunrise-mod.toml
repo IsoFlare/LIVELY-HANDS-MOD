@@ -1,0 +1,14 @@
+id = "lively_hands"
+name = "Lively Hands"
+version = "0.4.0"
+description = "Visible, animated first-person hands. An original mod, not a port."
+authors = ["IsoFlare"]
+# A native mod: Rust in src/, compiled by `cargo sunrise-mod build` against the game build [native] pins, beside data/ and assets/.
+side = "client"
+api = "0.2"
+capabilities = ["registries"]
+
+[native]
+mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"
+game = "26.3"
+sunrise = "814d486a73389a36d02a4e5b1e04e43edd13a439"

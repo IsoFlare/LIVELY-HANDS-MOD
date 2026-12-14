@@ -1,2 +1,116 @@
-# LIVELY-HANDS-MOD
-A Starling mod that brings life to first-person hand animations, adding smoother, more immersive item interactions. Currently a work in progress.
+<p align="center">
+  <img src="docs/logo.png" alt="Lively Hands logo" width="320">
+</p>
+
+<h1 align="center">Lively Hands <sup>BETA</sup></h1>
+
+<p align="center">
+  Animated, visible first-person hands for Starling (Sunrise).<br>
+  <b>Original mod by <a href="https://github.com/IsoFlare">IsoFlare</a>, built with Claude (Anthropic).</b>
+</p>
+
+---
+
+> ## ⚠️ Beta test, work in progress
+> Lively Hands is **still being built**. It is in **public beta testing**, so expect bugs, rough edges and
+> changes between versions. New versions are released often.
+>
+> **You are welcome to download it and try it.** Bug reports and feedback help a lot, so please
+> [open an issue](../../issues/new/choose) if something breaks.
+
+## Download and test
+
+1. Go to the **[Releases page](../../releases)** and download the latest `lively_hands-x.y.z.smod`.
+2. **Phone (64-bit ARM, Starling Preview):** open the `.smod` with Starling, then go to
+   **Options > Mods > Compile**.
+3. If the build fails, send the ZIP from **Options > Diagnostics** in a new issue.
+
+Current version: **0.4.0 (beta)**
+
+## Reporting bugs
+
+Open an [issue](../../issues/new/choose) and include:
+
+- what you did and what you expected to happen
+- your device and game build
+- the Diagnostics ZIP, if the mod failed to compile or crashed
+
+## About
+
+Lively Hands adds animated, visible first-person hands, with settings you can change while watching your
+own hand. It is an original mod written from scratch. It is not a port and contains no code, scripts or
+textures from Hold My Items or any other mod.
+
+### Open the settings
+
+- Options > Mods > Lively Hands > Config, or
+- the J key (rebind it under Options > Controls).
+
+The panel sits beside your hand, and every change shows on the hand at once. Drag a bar, tap - or +,
+or tap the number and type. Swing, Switch, Walk and Sprint play that motion as a preview.
+Changes are saved when you tap Apply or Done, or close the screen. Revert goes back to how the
+settings were when the screen opened. Reset clears the page's section; Reset all asks twice.
+
+### Tabs
+
+- **General:** on/off, arms, hand scale, arm width/length/depth (slim by default), animation speed, intensity,
+  smoothness, transition speed, action effects.
+- **Hands:** Main and Off move a hand together with its item. Main arm and Off arm move only the
+  arm, to line it up with the item (useful with resource packs that reshape items).
+- **Items:** moves only the item, not the arm. Position, rotation and scale for 13 categories (swords, axes,
+  pickaxes, shovels, hoes, bows, crossbows, shields, tridents, food, potions, blocks, other), plus intensity,
+  swing speed, swing angle and swing style (Game, Slash, Chop, Pick, Dig, Till, Thrust, Place). Copy a
+  category to another or all. Every style but Game winds up, hits, carries through and bounces back. Quick
+  attacks chain into a combo (Combo swings, in Motion, turns this off). Bare-handed punches use each fist in turn.
+- **Motion:** swing speed and angle, item switching, idle, walking, sprinting, turn lag, jumping,
+  sneaking, swimming and crawling, climbing.
+- **Presets:** Default, Calm, Lively, Cinematic, Compact, Items only, and three slots of your own.
+
+### Known limits (beta)
+
+- Items scale evenly; separate X, Y and Z scaling applies to the arm only. The game's hand pose
+  has one scale.
+- Maps are left to the game.
+- Spears, the spyglass and goat horns keep the game's pose while in use, with your offsets and
+  no extra arm.
+- Placing a block has no hook of its own: it uses the swing the game plays when you place.
+- Third-person animations are not changed.
+
+Settings are stored in the game's config folder as `lively_hands.txt`.
+
+## Building from source (for reference)
+
+On a computer with Rust 1.99.1:
+
+    cargo install cargo-sunrise-mod
+    cargo sunrise-mod build
+
+The build writes the `.smod` under `target/`. `cargo test` runs the animation and layout tests.
+
+Source layout:
+
+- `src/lib.rs`: game hooks and arm drawing
+- `src/anim.rs`: swings, item behaviour and the final pose
+- `src/rig.rs`: hand geometry and body motion
+- `src/motion.rs`: per-tick reading of the player
+- `src/config.rs`: settings, categories, presets, file format
+- `src/ui.rs`: settings screen layout and actions; `src/gui.rs`: the screen in game and the files
+- `src/math.rs`: the transform maths
+
+## Credits
+
+- **Created by [IsoFlare](https://github.com/IsoFlare)**: idea, design, direction and testing.
+- **Built with [Claude](https://claude.ai) by Anthropic**: code written with Claude as an AI coding partner.
+- Logo: pixel-art logo made for this project.
+
+## License and ownership
+
+Copyright © 2026 IsoFlare. **All rights reserved.**
+
+This is **not** open source. You may download, install and test Lively Hands for personal use and
+report bugs. You may **not** re-upload, redistribute, sell, fork-and-republish, repackage, or build
+a derivative or a copy of it without written permission from IsoFlare. See [LICENSE](LICENSE) for the
+full terms. Want to include it in a modpack or make a video? Open an issue and ask first.
+
+If you find a copy of this mod posted somewhere without credit or permission, please let me know by
+opening an issue.

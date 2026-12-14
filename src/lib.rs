@@ -1,0 +1,327 @@
+//! Lively Hands: visible, animated first-person hands. Original code and motion.
+pub mod anim;
+pub mod config;
+pub mod math;
+pub mod rig;
+pub mod ui;
+
+mod gui;
+mod motion;
+mod moves;
+
+use anim::{Frame, HandState};
+use config::{g, Category, Config};
+use mod_api::{
+    self, ClientHost, ClientTickPostEvent, Flow, Hand, HandDrawContext, Hooks, ItemStack,
+    KeyConflictContext, KeyRegistration, MainHand, Registrar, RegistrationContext, RenderHandEvent,
+    ScreenInitPostEvent, UseAnimation,
+};
+use rig::{Kind, Op, Ops, Use};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+pub(crate) const ID: &str = "lively_hands";
+
+/// Everything that changes while the game runs.
+pub(crate) struct App {
+    pub config: Config,
+    pub saved: Config,
+    pub ui: ui::Ui,
+    pub loaded: bool,
+    pub hands: [HandState; 2],
+    pub track: motion::Track,
+    /// A preview the screen asked for, and when it began.
+    pub preview: Option<(ui::Preview, f32)>,
+    pub screen_was_open: bool,
+    pub opened_at: f32,
+    started: Instant,
+}
+
+impl Default for App {
+    fn default() -> Self {
+        App {
+            config: Config::default(),
+            saved: Config::default(),
+            ui: ui::Ui::default(),
+            loaded: false,
+            hands: Default::default(),
+            track: Default::default(),
+            preview: None,
+            screen_was_open: false,
+            opened_at: 0.0,
+            started: Instant::now(),
+        }
+    }
+}
+
+impl App {
+    pub fn now(&self) -> f32 {
+        self.started.elapsed().as_secs_f32()
+    }
+}
+
+#[derive(Default)]
+struct Mod {
+    app: Arc<Mutex<App>>,
+}
+
+fn draw_ops(draw: &mut dyn HandDrawContext, ops: &Ops) {
+    for op in ops.iter() {
+        match op {
+            Op::T(by) => draw.translate(by),
+            Op::Rx(d) => draw.rotate_about([1.0, 0.0, 0.0], d, [0.0; 3]),
+            Op::Ry(d) => draw.rotate_about([0.0, 1.0, 0.0], d, [0.0; 3]),
+            Op::Rz(d) => draw.rotate_about([0.0, 0.0, 1.0], d, [0.0; 3]),
+            Op::S(v) => draw.scale(v),
+        }
+    }
+}
+
+fn draw_arm(draw: &mut dyn HandDrawContext, side: MainHand, ops: &[&Ops]) {
+    draw.push();
+    for list in ops {
+        draw_ops(draw, list);
+    }
+    draw.render_arm(side);
+    draw.pop();
+}
+
+/// What is in the hand, as far as animation cares.
+struct Held {
+    kind: Kind,
+    category: Category,
+    animation: UseAnimation,
+    item: u64,
+    crossbow: bool,
+    rod: bool,
+}
+
+fn held(host: &dyn ClientHost, stack: Option<&ItemStack>) -> Held {
+    let mut held = Held {
+        kind: Kind::Generic,
+        category: Category::Other,
+        animation: UseAnimation::None,
+        item: 0,
+        crossbow: false,
+        rod: false,
+    };
+    let Some(stack) = stack else { return held };
+    let key = stack.item();
+    let Some(id) = key.id(host) else { return held };
+    let block = host.block_key(id).and_then(|b| host.block_item(b)) == Some(key);
+    held.animation = stack.use_animation(host);
+    held.kind = rig::classify(id, block);
+    held.category = Category::of(
+        id,
+        held.animation == UseAnimation::Eat,
+        held.animation == UseAnimation::Drink,
+        block,
+    );
+    // FNV-1a: enough to notice the item changing, with nothing allocated.
+    held.item = id.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+    held.crossbow = held.category == Category::Crossbow;
+    held.rod = id == "minecraft:fishing_rod";
+    // Maps are read, not swung: the game keeps them.
+    if held.kind == Kind::Untouched && id != "minecraft:filled_map" {
+        held.kind = Kind::Generic;
+    } else if id == "minecraft:filled_map" {
+        held.kind = Kind::Untouched;
+    }
+    held
+}
+
+fn charged(stack: &ItemStack) -> bool {
+    use mod_api::Tag;
+    const KEY: &str = "minecraft:charged_projectiles";
+    stack.components().is_some_and(|c| {
+        // Compared unit by unit, so no key string is built each frame.
+        c.as_nbt().iter().any(|(key, tag)| {
+            key.0.iter().copied().eq(KEY.encode_utf16())
+                && matches!(tag, Tag::List(list) if !list.is_empty())
+        })
+    })
+}
+
+#[mod_api::sunrise_mod]
+impl Hooks for Mod {
+    fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
+        r.register_key_mapping(
+            KeyRegistration::new("open", "key.keyboard.j")
+                .label("lively_hands.key.open")
+                .context(KeyConflictContext::InGame),
+        );
+        // Mods > Config opens the mod's own screen.
+        let _ = r.register_config_screen(Arc::new(|_host: &dyn ClientHost| true));
+    }
+
+    fn client_tick_post(&self, host: &mut dyn ClientHost, _event: &mut ClientTickPostEvent) {
+        let Ok(mut app) = self.app.lock() else { return };
+        gui::load_once(host, &mut app);
+        app.track.sample(host);
+        let open = host.mod_screen() == Some(ID);
+        if app.screen_was_open && !open {
+            gui::closed(host, &mut app);
+        }
+        app.screen_was_open = open;
+        // Opening the screen builds it at once, which takes the lock again.
+        drop(app);
+        if let Ok(key) = host.mod_key_mapping(ID, "open") {
+            if key.consume_click(host).unwrap_or(false) && !open {
+                host.mod_screen_open(ID);
+            }
+        }
+    }
+
+    fn screen_init_post(&self, host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
+        if host.mod_screen() != Some(ID) {
+            return;
+        }
+        let [_, _, width, height] = event.screen.rect;
+        event.widgets.add_widget(Box::new(gui::Panel::open(&self.app, host, [width, height])));
+    }
+
+    fn render_hand(&self, host: &dyn ClientHost, event: &mut RenderHandEvent<'_, '_>) -> Flow {
+        let Ok(mut app) = self.app.lock() else { return Flow::Continue };
+        let app = &mut *app;
+        if app.config.global[g::ENABLED] <= 0.5 {
+            return Flow::Continue;
+        }
+        let now = app.now();
+        let render = &mut *event.render;
+        let hand = render.hand;
+        let index = usize::from(hand == Hand::Off);
+        let left = host.gui_options().main_hand_left != (hand == Hand::Off);
+        let side = if left { MainHand::Left } else { MainHand::Right };
+        let (equip, attack, partial) = (render.equip, render.swing, render.partial);
+        let stack = render.stack;
+        let info = held(host, stack);
+        if index == 0 {
+            app.ui.held = stack.map(|_| info.category);
+        }
+        if info.kind == Kind::Untouched {
+            return Flow::Continue;
+        }
+
+        let loaded = info.crossbow && stack.is_some_and(charged);
+        // A spear is held its own way: no arm of ours under it.
+        let mut known_pose = info.animation != UseAnimation::Spear;
+        let used = match host.local_item_use() {
+            Some(u) if u.hand == hand => {
+                let ticks = u.ticks_used as f32 + partial;
+                match info.animation {
+                    UseAnimation::Eat | UseAnimation::Drink => Use::Eat {
+                        time: u.ticks_remaining as f32 - partial + 1.0,
+                        duration: (u.ticks_used + u.ticks_remaining) as f32,
+                    },
+                    UseAnimation::Bow => Use::Bow { ticks },
+                    UseAnimation::Crossbow => Use::Crossbow { ticks },
+                    UseAnimation::Block => Use::Block,
+                    UseAnimation::Trident => Use::Trident { ticks },
+                    UseAnimation::Brush => Use::Brush {
+                        remaining: u.ticks_remaining as f32,
+                        partial,
+                    },
+                    // Poses the mod does not rebuild: offsets only.
+                    _ => {
+                        known_pose = false;
+                        Use::None
+                    }
+                }
+            }
+            _ if loaded && index == 0 && attack < 0.001 => Use::Charged,
+            _ => Use::None,
+        };
+
+        let mut motion = app.track.blend(partial);
+        let (mut poke, mut lower) = (false, 0.0);
+        if let Some((kind, at)) = app.preview {
+            let t = now - at;
+            let edited = if app.ui.tab == 1 { app.ui.hand % 2 } else { 0 };
+            match kind {
+                // One swing: taken by the hand being edited, then forgotten.
+                ui::Preview::Swing if t < 1.0 => {
+                    if index == edited {
+                        poke = true;
+                        app.preview = None;
+                    }
+                }
+                ui::Preview::Switch if t < 0.6 => {
+                    lower = if index == edited { 1.0 - (t / 0.3 - 1.0).abs() } else { 0.0 };
+                }
+                ui::Preview::Walk | ui::Preview::Sprint if t < 3.0 => {
+                    motion.speed = 1.0;
+                    motion.stride = now * 11.0;
+                    if kind == ui::Preview::Sprint {
+                        motion.speed = 1.3;
+                        motion.sprint = 1.0;
+                    }
+                }
+                _ => app.preview = None,
+            }
+        }
+
+        let frame = Frame {
+            now,
+            left,
+            hand: index,
+            category: info.category,
+            kind: info.kind,
+            used,
+            known_pose,
+            attack,
+            equip,
+            item: info.item,
+            empty: stack.is_none(),
+            charged: loaded,
+            breaking: app.track.breaking,
+            rod: info.rod.then_some(app.track.hook),
+            poke,
+            lower,
+            other_swing: if index == 1 { app.hands[0].swinging(now) } else { 0.0 },
+        };
+        let out = anim::compose(&app.config, &mut app.hands[index], &frame, &motion);
+        render.translation = out.translation;
+        render.rotation = out.rotation;
+        render.scale = out.scale;
+
+        if app.config.global[g::ARMS] <= 0.5 {
+            return Flow::Continue;
+        }
+        let invisible = host
+            .local_player()
+            .and_then(|p| p.entity().is_invisible(host))
+            .unwrap_or(false);
+        if invisible {
+            return Flow::Continue;
+        }
+
+        let draw = &mut *event.draw;
+        if stack.is_none() {
+            // The game draws the empty main arm with our pose. The empty off
+            // hand only appears when both hands are at work.
+            let both = motion.swim.max(motion.crawl).max(motion.climb);
+            if hand == Hand::Off && both <= 0.05 {
+                // Every second bare punch is thrown by the other fist.
+                if let Some(fist) = anim::off_fist(&app.config, &app.hands[0], now, left) {
+                    draw_arm(draw, side, &[&fist]);
+                }
+            }
+            if hand == Hand::Off && both > 0.05 {
+                let mut t = out.translation;
+                t[1] -= (1.0 - both) * 0.7;
+                let mut pose = rig::pose_ops(t, out.rotation);
+                pose.push(Op::S([out.scale; 3]));
+                draw_arm(draw, side, &[&pose, &rig::bare_arm(left, 0.0, 0.0)]);
+            }
+            return Flow::Continue;
+        }
+        if let Some(arm) = out.arm {
+            draw_arm(draw, side, &[&arm]);
+        }
+        if let Some(other) = out.other {
+            let side = if left { MainHand::Right } else { MainHand::Left };
+            draw_arm(draw, side, &[&other]);
+        }
+        Flow::Continue
+    }
+}
