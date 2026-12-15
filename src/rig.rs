@@ -61,6 +61,8 @@ pub enum Use {
     Brush { remaining: f32, partial: f32 },
     /// A loaded crossbow at rest in the main hand, turned aside.
     Charged,
+    /// A spear held out, ready to charge.
+    Spear { ticks: f32 },
 }
 
 const PI: f32 = std::f32::consts::PI;
@@ -87,7 +89,7 @@ pub fn item_anchor(left: bool, equip: f32, attack: f32, used: Use) -> Ops {
                 .push(Op::Rz(s * j * 30.0))
                 .push(base);
         }
-        Use::Block => {
+        Use::Block | Use::Spear { .. } => {
             o.push(base);
         }
         Use::Trident { ticks } => {
@@ -178,7 +180,9 @@ pub enum Kind {
     /// Hangs from the hand and swings: lanterns.
     Hanging,
     Torch,
-    /// Left exactly as the game draws it: maps, spears, spyglass.
+    /// Drawn by the mod itself, in its own stance.
+    Spear,
+    /// Left exactly as the game draws it: maps, spyglass, goat horns.
     Untouched,
 }
 
@@ -186,8 +190,10 @@ pub enum Kind {
 pub fn classify(id: &str, looks_like_block: bool) -> Kind {
     let name = id.rsplit(':').next().unwrap_or(id);
     let ends = |s: &str| name.ends_with(s);
-    if matches!(name, "filled_map" | "spyglass" | "brush" | "goat_horn") || ends("_spear") {
+    if matches!(name, "filled_map" | "spyglass" | "brush" | "goat_horn") {
         Kind::Untouched
+    } else if ends("_spear") {
+        Kind::Spear
     } else if ends("lantern") && name != "jack_o_lantern" && name != "sea_lantern" {
         Kind::Hanging
     } else if ends("torch") {
@@ -261,7 +267,7 @@ pub fn grip_pixel(kind: Kind) -> Option<V> {
         Kind::Bow => (6.0, 10.5),
         Kind::Crossbow => (12.5, 3.5),
         Kind::Generic | Kind::Food | Kind::Torch => (8.0, 3.0),
-        Kind::Block | Kind::Hanging | Kind::Trident | Kind::Shield | Kind::Untouched => return None,
+        Kind::Block | Kind::Hanging | Kind::Trident | Kind::Shield | Kind::Spear | Kind::Untouched => return None,
     };
     Some([x, y, 8.0])
 }
@@ -280,7 +286,10 @@ pub fn grip(kind: Kind) -> V {
         Kind::Rod => model_point([0.0, 1.6, 0.8], [0.0, 90.0, 25.0], 0.68, [x, y, z]),
         Kind::Crossbow => crossbow_point(x, y),
         // Special models: a point part way up the shaft, and the handle behind the plate.
-        Kind::Trident => [0.31, -0.10, 0.03],
+        Kind::Trident => [0.31, -0.23, 0.11],
+        // The spear model stands upright (x 0.196, butt at y -0.76, point at y 1.01); the fist
+        // is a quarter of the way up from the butt.
+        Kind::Spear => [0.196, -0.33, 0.085],
         Kind::Shield => [-0.06, -0.55, 0.16],
         // Under the near lower corner of the cube.
         Kind::Block => model_point([0.0; 3], [0.0, 45.0, 0.0], 0.4, [11.0, 0.0, 11.0]),
@@ -323,11 +332,17 @@ pub fn hold_offset(left: bool, kind: Kind) -> V {
         Kind::Rod => 0.12,
         Kind::Crossbow => 0.06,
         Kind::Bow => 0.05,
-        Kind::Hanging => 0.04,
-        Kind::Trident | Kind::Shield | Kind::Untouched => 0.0,
+        Kind::Hanging => 0.10,
+        // Held well up, or the fist is off the screen.
+        Kind::Trident => 0.30,
+        Kind::Shield | Kind::Spear | Kind::Untouched => 0.0,
     };
     // A lantern swings, so it is held further in from the edge.
-    let inward = if kind == Kind::Hanging { 0.14 } else { 0.05 };
+    let inward = match kind {
+        Kind::Hanging => 0.14,
+        Kind::Trident => 0.20,
+        _ => 0.05,
+    };
     [side(left) * -inward, up, -0.05]
 }
 
@@ -423,6 +438,8 @@ pub struct Motion {
     pub climb: f32,
     pub sprint: f32,
     pub glide: f32,
+    /// A riptide dash.
+    pub spin: f32,
 }
 
 impl Motion {
@@ -479,17 +496,18 @@ pub fn hand_motion(
     t[1] += breath * 0.010 * k.idle * calm;
     r[2] += s * (m.time * 1.1 + phase).sin() * 1.0 * k.idle * calm;
 
-    let step = m.speed.min(1.8) * k.walk * calm;
-    t[0] += (m.stride).sin() * 0.032 * step;
-    t[1] += -((m.stride + phase * 0.5).cos().abs()) * 0.044 * step + 0.018 * step;
-    t[2] += (m.stride + phase).sin() * 0.045 * step;
-    r[0] += (m.stride + phase).sin() * 5.0 * step;
-    r[2] += (m.stride).sin() * 2.5 * step;
+    // Kept small: the game's view bobbing already moves the hands.
+    let step = m.speed.min(1.3) * k.walk * calm;
+    t[0] += m.stride.sin() * 0.012 * step;
+    // Smooth at the bottom of each footfall, so nothing jerks.
+    t[1] -= (m.stride * 2.0).cos() * 0.007 * step;
+    t[2] += (m.stride + phase).sin() * 0.012 * step;
+    r[0] += (m.stride + phase).sin() * 1.2 * step;
     // Sprinting: the arms pump in turn.
     let pump = (m.stride + phase).sin() * m.sprint * k.walk.min(1.5) * calm;
-    t[1] += pump * 0.05;
-    t[2] -= pump * 0.07;
-    r[0] += pump * 9.0;
+    t[1] += pump * 0.014;
+    t[2] -= pump * 0.022;
+    r[0] += pump * 2.0;
 
     let heavy = match kind {
         Kind::Tool | Kind::Sword | Kind::Mace => 1.3,
@@ -555,14 +573,15 @@ pub fn hand_motion(
     (t, r)
 }
 
-/// Extra swing of a hanging item about the hand that holds it: pitch and roll.
+/// Where a hanging item wants to hang, as pitch and roll about the hand: it
+/// trails when running or turning and swings with the steps.
 pub fn pendulum(left: bool, m: &Motion) -> [f32; 2] {
     let s = side(left);
+    let moving = m.speed.min(1.3);
     [
-        (m.time * 2.3).sin() * 3.0 + (m.stride * 0.5).sin() * 9.0 * m.speed.min(1.5)
-            + m.lag[1].clamp(-30.0, 30.0) * 0.4
-            - m.lift * 12.0,
-        s * (m.time * 1.9).cos() * 2.5 + m.lag[0].clamp(-30.0, 30.0) * -0.7,
+        (m.time * 1.6).sin() * 1.5 - m.sprint * moving * 14.0 + m.lag[1].clamp(-30.0, 30.0) * 0.4
+            - m.lift * 14.0,
+        s * (m.time * 1.3).cos() * 1.5 + m.stride.sin() * 6.0 * moving + m.lag[0].clamp(-30.0, 30.0) * -0.8,
     ]
 }
 

@@ -20,21 +20,34 @@
 
 ## Download and test
 
-1. Download **[lively_hands-0.5.0.smod](downloads/lively_hands-0.5.0.smod)** (click it, then the download button), or check the **[Releases page](../../releases)** for newer versions. Older version: [0.4.0](downloads/lively_hands-0.4.0.smod).
+1. Download **[lively_hands-0.6.1.smod](downloads/lively_hands-0.6.1.smod)** (click it, then the download button), or check the **[Releases page](../../releases)** for newer versions. Older versions: [0.5.0](downloads/lively_hands-0.5.0.smod), [0.4.0](downloads/lively_hands-0.4.0.smod).
 2. **Phone (64-bit ARM, Starling Preview):** open the `.smod` with Starling, then go to
    **Options > Mods > Compile**.
 3. If the build fails, send the ZIP from **Options > Diagnostics** in a new issue.
 
-Current version: **0.5.0 (beta)**
+Current version: **0.6.1 (beta)**
 
 ## Showcase
 
-[![Lively Hands 0.5.0 showcase](docs/showcase-preview.png)](docs/showcase-preview.mp4)
+[![Lively Hands 0.6.1 showcase](docs/showcase-preview.png)](docs/showcase-preview.mp4)
 
 ▶ [Watch the 2 minute showcase](docs/showcase-preview.mp4). **Note:** this is a *preview render* made to show the
 animations, **not recording from inside the game**.
 
-## What's new in 0.5.0
+## What's new in 0.6.1
+
+- **Calmer walking and running:** much smaller, smoother hand motion, so the hands no longer waggle.
+- **Spear:** held and drawn by the mod in its own stance, with the fist on the shaft. It is carried
+  tip up, held low when running, levelled when charging, and has a thrust and a lunge.
+- **Trident:** held lower on the shaft, carried like a lance when running, with its own lunge swing,
+  a strain while you charge a throw, and a **riptide dash** that drives it out point first and spins it.
+- **Lantern:** hangs from a steady fist and swings like a weight; it trails when you run or turn.
+- **Bow:** held face on, with the hand on the handle and the string hand at the arrow.
+- Spears now count under **Tridents/Spears** in the Items tab.
+
+Still beta: the spear and the riptide spin have not been tuned in game yet. Tell me what looks off.
+
+## What was new in 0.5.0
 
 - Each kind of item has its own way of being carried while standing, walking and running, with a small
   flourish now and then when you stand still.
@@ -87,8 +100,10 @@ settings were when the screen opened. Reset clears the page's section; Reset all
 - Items scale evenly; separate X, Y and Z scaling applies to the arm only. The game's hand pose
   has one scale.
 - Maps are left to the game.
-- Spears, the spyglass and goat horns keep the game's pose while in use, with your offsets and
-  no extra arm.
+- The spyglass and goat horns keep the game's pose while in use, with your offsets and no extra arm.
+- Spears are drawn by the mod in its own stance; if the game cannot draw the item this way, it falls
+  back to the game's own spear. A thrown trident keeps the game's pose with no extra arm, and the
+  screen effects of a riptide dash are the game's own.
 - Placing a block has no hook of its own: it uses the swing the game plays when you place.
 - Third-person animations are not changed.
 
@@ -127,7 +142,7 @@ Copyright © 2026 IsoFlare. **All rights reserved.**
 
 This is **not** open source. You may download, install and test Lively Hands for personal use and
 report bugs. You may **not** re-upload, redistribute, sell, fork-and-republish, repackage, or build
-a derivative or a copy of it without written permission from IsoFlare. Seee [LICENSE](LICENSE) for the
+a derivative or a copy of it without written permission from IsoFlare. See [LICENSE](LICENSE) for the
 full terms. Want to include it in a modpack or make a video? Open an issue and ask first.
 
 If you find a copy of this mod posted somewhere without credit or permission, please let me know by

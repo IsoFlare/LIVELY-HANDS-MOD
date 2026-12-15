@@ -16,7 +16,7 @@ use config::{g, Category, Config};
 use mod_api::{
     self, ClientHost, ClientTickPostEvent, Flow, Hand, HandDrawContext, Hooks, ItemStack,
     KeyConflictContext, KeyRegistration, MainHand, Registrar, RegistrationContext, RenderHandEvent,
-    ScreenInitPostEvent, UseAnimation, ClientReloadHost, ClientResourcesReloadedEvent, Identifier, PackType,
+    ScreenInitPostEvent, UseAnimation, ItemDisplayContext, ClientReloadHost, ClientResourcesReloadedEvent, Identifier, PackType,
 };
 use rig::{Kind, Op, Ops, Use, V};
 use std::collections::HashMap;
@@ -76,6 +76,9 @@ impl App {
     fn grip(&mut self, host: &dyn ClientHost, stack: Option<&ItemStack>, kind: Kind, item: u64, left: bool) -> V {
         let built_in = rig::grip(kind);
         let Some(stack) = stack else { return built_in };
+        if kind == Kind::Spear {
+            return built_in;
+        }
         if self.config.global[g::PACKS] <= 0.5 {
             return built_in;
         }
@@ -270,8 +273,7 @@ impl Hooks for Mod {
         }
 
         let loaded = info.crossbow && stack.is_some_and(charged);
-        // A spear is held its own way: no arm of ours under it.
-        let mut known_pose = info.animation != UseAnimation::Spear;
+        let mut known_pose = true;
         let used = match host.local_item_use() {
             Some(u) if u.hand == hand => {
                 let ticks = u.ticks_used as f32 + partial;
@@ -284,6 +286,7 @@ impl Hooks for Mod {
                     UseAnimation::Crossbow => Use::Crossbow { ticks },
                     UseAnimation::Block => Use::Block,
                     UseAnimation::Trident => Use::Trident { ticks },
+                    UseAnimation::Spear => Use::Spear { ticks },
                     UseAnimation::Brush => Use::Brush {
                         remaining: u.ticks_remaining as f32,
                         partial,
@@ -352,6 +355,23 @@ impl Hooks for Mod {
         render.translation = out.translation;
         render.rotation = out.rotation;
         render.scale = out.scale;
+
+        // A spear is placed and drawn by the mod, in place of the game's.
+        if let (Some(list), Some(stack)) = (&out.item, stack) {
+            let context = if left {
+                ItemDisplayContext::FirstPersonLeftHand
+            } else {
+                ItemDisplayContext::FirstPersonRightHand
+            };
+            let draw = &mut *event.draw;
+            draw.push();
+            draw_ops(draw, list);
+            let drawn = draw.item(stack, context, None, 0);
+            draw.pop();
+            if drawn {
+                event.cancelled = true;
+            }
+        }
 
         if app.config.global[g::ARMS] <= 0.5 {
             return Flow::Continue;
