@@ -104,6 +104,14 @@ fn smooth(x: f32) -> f32 {
 }
 
 /// Where a move is at `u` (0 to 1), starting from the pose it took over from.
+/// A trident is driven point first: draw back, tip it level and lunge.
+pub const LUNGE: [Move; 2] = [
+    m(([0.04, 0.06, 0.18], [-40.0, 6.0, 0.0]), ([-0.22, 0.12, -0.42], [-62.0, 10.0, -4.0]),
+      ([-0.24, 0.12, -0.50], [-66.0, 10.0, -4.0]), ([0.02, -0.02, 0.03], [5.0, -2.0, 0.0])),
+    m(([0.08, 0.16, 0.12], [-48.0, 0.0, 12.0]), ([-0.30, 0.04, -0.40], [-72.0, 16.0, 8.0]),
+      ([-0.32, 0.02, -0.46], [-76.0, 16.0, 8.0]), ([0.02, -0.02, 0.02], [5.0, -2.0, -2.0])),
+];
+
 pub fn sample(mv: &Move, from: Pose, u: f32) -> Pose {
     let part = |a: f32, b: f32| ((u - a) / (b - a)).clamp(0.0, 1.0);
     if u < 0.15 {

@@ -16,6 +16,8 @@ pub enum Act {
     Cast,
     Reel,
     Raise,
+    /// A spear let go of after a charge.
+    Lunge,
 }
 
 impl Act {
@@ -24,6 +26,7 @@ impl Act {
             Act::Release | Act::Fire => 0.35,
             Act::Raise => 0.3,
             Act::Throw => 0.4,
+            Act::Lunge => 0.4,
             Act::Cast => 0.45,
             Act::Reel => 0.4,
         }
@@ -93,6 +96,9 @@ pub struct HandState {
     motion_r: V,
     speed_t: V,
     speed_r: V,
+    /// A hanging item's swing: pitch and roll, and how fast each changes.
+    sway: [f32; 2],
+    sway_speed: [f32; 2],
 }
 
 /// The game's swing takes six ticks.
@@ -119,6 +125,7 @@ impl HandState {
             match (self.used, f.used) {
                 (Some(Use::Bow { ticks }), Use::None) if ticks > 3.0 => self.act = Some((Act::Release, f.now)),
                 (Some(Use::Trident { ticks }), Use::None) if ticks > 8.0 => self.act = Some((Act::Throw, f.now)),
+                (Some(Use::Spear { ticks }), Use::None) if ticks > 6.0 => self.act = Some((Act::Lunge, f.now)),
                 _ => {}
             }
             if self.charged && !f.charged {
@@ -301,6 +308,7 @@ fn item_motion(f: &Frame, hand: &HandState, time: f32, amount: f32, actions: f32
             r[2] += wave(2.6) * 3.0 * calm;
             r[0] += (time * 2.1).cos() * 1.5 * calm;
         }
+        Category::Block if f.kind == Kind::Hanging => {}
         Category::Block => r[1] += wave(0.8) * 2.5 * calm,
         Category::Other => r[1] += wave(1.4) * 1.0 * calm,
     }
@@ -345,7 +353,13 @@ fn item_motion(f: &Frame, hand: &HandState, time: f32, amount: f32, actions: f32
             t[1] += 0.06 * hand.busy * actions;
             t[0] += s * -0.08 * hand.busy * actions;
         }
-        Use::Trident { ticks } => t[2] += 0.08 * (ticks / 10.0).min(1.0) * actions,
+        Use::Trident { ticks } => {
+            let power = (ticks / 10.0).min(1.0);
+            t[2] += 0.08 * power * actions;
+            // Straining against the pull: the prongs shiver more as it charges.
+            t[0] += wave(43.0) * 0.004 * power * actions;
+            r[2] += s * wave(37.0) * 1.8 * power * actions;
+        }
         _ => {}
     }
 
@@ -372,6 +386,7 @@ fn item_motion(f: &Frame, hand: &HandState, time: f32, amount: f32, actions: f32
                     t[2] -= 0.55 * kick;
                     r[0] -= 45.0 * kick;
                 }
+                Act::Lunge => {}
                 Act::Cast => {
                     let w = strike(u) * actions;
                     r[0] -= 48.0 * w;
@@ -410,6 +425,8 @@ fn switch_motion(f: &Frame, k: f32) -> (V, V) {
         Category::Block => ([0.0, 0.0, 0.0], [0.0, s * 90.0, 0.0]),
         _ => ([0.0, 0.0, 0.0], [-18.0, 0.0, s * 30.0]),
     };
+    // A lantern just rises; spinning it would wind up its chain.
+    let r = if f.kind == Kind::Hanging { [0.0; 3] } else { r };
     ([s * t[0] * e, t[1] * e, t[2] * e], [r[0] * e, r[1] * e, r[2] * e])
 }
 
@@ -422,6 +439,8 @@ pub struct Out {
     pub arm: Option<Ops>,
     /// The free hand's arm, when an action needs both.
     pub other: Option<Ops>,
+    /// An item the mod draws itself, in place of the game's.
+    pub item: Option<Ops>,
 }
 
 /// Builds one hand's pose for this frame.
@@ -492,6 +511,13 @@ pub fn compose(cfg: &Config, hand: &mut HandState, f: &Frame, motion: &Motion) -
         });
         add([s * g.t[0], g.t[1], g.t[2]], [g.r[0], s * g.r[1], s * g.r[2]]);
         wrist = [g.wrist[0], s * g.wrist[1], s * g.wrist[2]];
+        // Riptide: the trident is driven out in front, point first, and spins on its shaft.
+        if f.kind == Kind::Trident && motion.spin > 0.01 {
+            let sp = motion.spin.clamp(0.0, 1.0) * gl[g::ACTIONS].min(1.5);
+            add([s * -0.06 * sp, 0.14 * sp, -0.34 * sp], [-6.0 * sp, 0.0, 0.0]);
+            wrist[0] -= 80.0 * sp;
+            wrist[1] += s * (f.now * 3.0).fract() * 360.0 * sp;
+        }
     }
     // Gliding sweeps the hands back.
     add([s * 0.10 * m.glide, -0.06 * m.glide, 0.14 * m.glide], [8.0 * m.glide, 0.0, s * -14.0 * m.glide]);
@@ -503,7 +529,8 @@ pub fn compose(cfg: &Config, hand: &mut HandState, f: &Frame, motion: &Motion) -
         (hand.speed_t, hand.speed_r) = ([0.0; 3], [0.0; 3]);
     } else {
         let stiff = 700.0 - 520.0 * gl[g::SMOOTH].min(1.0);
-        let damp = 1.1 * stiff.sqrt();
+        // Nearly critical: it settles without swinging past and back.
+        let damp = 1.85 * stiff.sqrt();
         // Short steps keep it stable at any frame rate.
         let steps = (dt * 120.0).ceil().max(1.0);
         let h = dt / steps;
@@ -526,11 +553,21 @@ pub fn compose(cfg: &Config, hand: &mut HandState, f: &Frame, motion: &Motion) -
             t[i] += st[i];
             r[i] += sr[i];
         }
-        if f.kind == Kind::Hanging && hand.busy < 0.5 {
-            let sway = rig::pendulum(f.left, &m);
-            r[0] += sway[0] * strength.idle.min(1.5);
-            r[2] += sway[1] * strength.idle.min(1.5);
+    }
+
+    // A lantern swings under the fist like a weight; the arm stays still.
+    if f.kind == Kind::Hanging && !f.empty {
+        let want = rig::pendulum(f.left, &m);
+        let steps = (dt * 120.0).ceil().max(1.0);
+        for _ in 0..steps as u32 {
+            for i in 0..2 {
+                hand.sway_speed[i] += ((want[i] - hand.sway[i]) * 45.0 - hand.sway_speed[i] * 3.5) * (dt / steps);
+                hand.sway[i] = (hand.sway[i] + hand.sway_speed[i] * (dt / steps)).clamp(-35.0, 35.0);
+            }
         }
+        let k = strength.idle.min(1.5) * (1.0 - hand.busy);
+        wrist[0] += hand.sway[0] * k;
+        wrist[2] += hand.sway[1] * k;
     }
 
     // Where the user put this hand: item and arm together.
@@ -576,10 +613,19 @@ pub fn compose(cfg: &Config, hand: &mut HandState, f: &Frame, motion: &Motion) -
             [s * -0.06 * k, 0.17 * k, -0.08 * k]
         }
         Use::Charged => [0.0, 0.08, 0.0],
+        // Drawn back lower down, so the shaft and the fist stay on the screen.
+        Use::Trident { ticks } => {
+            let k = smooth_step(ticks / 5.0);
+            [s * 0.02 * k, -0.30 * k, 0.08 * k]
+        }
         _ => [0.0; 3],
     };
     for i in 0..3 {
         t[i] += aim[i];
+    }
+
+    if f.kind == Kind::Spear && !f.empty {
+        return spear(cfg, hand, f, motion, (t, r, wrist), u);
     }
 
     // The grip point is what everything turns and grows about.
@@ -621,7 +667,11 @@ pub fn compose(cfg: &Config, hand: &mut HandState, f: &Frame, motion: &Motion) -
             core = game_swing(f.left, f.equip, u, angle);
             half = game_swing(f.left, f.equip, u, angle * 0.5);
         } else {
-            let list = moves::moves(style);
+            let list: &[moves::Move] = if style == 6 && f.category == Category::Trident {
+                &moves::LUNGE
+            } else {
+                moves::moves(style)
+            };
             // Digging repeats one stroke; fighting runs through the combo.
             let step = if f.breaking && style != 1 { 0 } else { hand.step as usize };
             hand.pose = if hand.swing_at.is_some() {
@@ -695,8 +745,9 @@ pub fn compose(cfg: &Config, hand: &mut HandState, f: &Frame, motion: &Motion) -
     // While an item is in use the game turns it every which way, so the arm does
     // not turn with it: it reaches up from below to wherever the handle now is.
     let held_at = rig::use_point(f.left, f.equip, f.attack, f.used, [s * grip[0], grip[1], grip[2]]);
-    let arm = (arms && !f.empty && f.known_pose).then(|| {
-        let aimed = matches!(f.used, Use::Eat { .. } | Use::Bow { .. } | Use::Crossbow { .. } | Use::Charged);
+    // A thrown trident is left to the game's own pose: no arm of ours is placed under it.
+    let arm = (arms && !f.empty && f.known_pose && !matches!(f.used, Use::Trident { .. })).then(|| {
+        let aimed = matches!(f.used, Use::Eat { .. } | Use::Bow { .. } | Use::Crossbow { .. } | Use::Charged | Use::Trident { .. });
         let core = if aimed { Affine::IDENTITY } else { arm_core };
         let (t, r, k) = placed.then(adjust(&cfg.arms[f.hand])).then(core).parts();
         let mut list = Ops::default();
@@ -709,6 +760,8 @@ pub fn compose(cfg: &Config, hand: &mut HandState, f: &Frame, motion: &Motion) -
             let (yaw, pitch) = match f.used {
                 Use::Bow { .. } => (24.0, -46.0),
                 Use::Crossbow { .. } | Use::Charged => (26.0, -18.0),
+                // Raised to the shoulder, ready to throw.
+                Use::Trident { .. } => (18.0, -30.0),
                 _ => (32.0, -48.0),
             };
             rig::arm_angled(f.left, held_at, yaw, pitch)
@@ -758,7 +811,118 @@ pub fn compose(cfg: &Config, hand: &mut HandState, f: &Frame, motion: &Motion) -
         }
         _ => None,
     };
-    Out { translation, rotation, scale, arm, other }
+    Out { translation, rotation, scale, arm, other, item: None }
+}
+
+/// A spear's stance, thrust and charge. The game's own spear poses are not
+/// used: the whole item is placed here and drawn by the mod.
+///
+/// The model stands upright. The fist is a quarter of the way up the shaft;
+/// the point is tipped forward from the vertical by `tilt` and turned in by `turn`.
+fn spear(cfg: &Config, hand: &HandState, f: &Frame, motion: &Motion, (t, r, wrist): (V, V, V), u: f32) -> Out {
+    let gl = &cfg.global;
+    let profile = &cfg.profiles[f.category as usize];
+    let s = if f.left { -1.0 } else { 1.0 };
+    let mix = |a: f32, b: f32, k: f32| a + (b - a) * k;
+    let overall = gl[g::INTENSITY] * profile[p::INTENSITY];
+    let time = f.now * gl[g::SPEED];
+    // Where the fist is (right hand), how far the point is tipped forward, how far turned in.
+    let mut at = [0.50, -0.46, -0.70];
+    let (mut tilt, mut turn) = (62.0, 10.0);
+    let mut toward = |pose: V, forward: f32, yaw: f32, k: f32| {
+        for i in 0..3 {
+            at[i] = mix(at[i], pose[i], k);
+        }
+        tilt = mix(tilt, forward, k);
+        turn = mix(turn, yaw, k);
+    };
+    let moving = motion.speed.clamp(0.0, 1.0);
+    let run = motion.sprint.clamp(0.0, 1.0) * moving;
+    let walk = moving * (1.0 - motion.sprint.clamp(0.0, 1.0));
+    // Running: couched low, the point nearly level.
+    toward([0.48, -0.50, -0.66], 76.0, 6.0, run * gl[g::SPRINT].min(1.0));
+    // Charging: levelled at the crosshair, drawn back as the charge builds.
+    let charge = match f.used {
+        Use::Spear { ticks } => smooth_step(ticks / 8.0),
+        _ => 0.0,
+    };
+    toward([0.40, -0.32, -0.60 + 0.16 * charge], 86.0, 7.0, hand.busy);
+    // The thrust: a draw back, then straight out along the shaft.
+    let jab = if u > 0.0 && u < 1.0 { strike(u) * gl[g::SWING_ANGLE] * profile[p::ANGLE] } else { 0.0 };
+    toward([0.34, -0.34, -0.70], 84.0, 9.0, jab.clamp(0.0, 1.0));
+    at[0] -= 0.05 * jab;
+    at[2] -= 0.46 * jab;
+    tilt += 6.0 * (-jab).max(0.0);
+    // Let go of a charge: a lunge.
+    if let Some((Act::Lunge, at_)) = hand.act {
+        let k = (f.now - at_) / Act::Lunge.seconds();
+        if (0.0..1.0).contains(&k) {
+            let kick = (k * PI).sin() * (1.0 - k) * 2.4;
+            at[2] -= 0.55 * kick * gl[g::ACTIONS];
+            at[1] += 0.03 * kick * gl[g::ACTIONS];
+            tilt += 5.0 * kick;
+        }
+    }
+    // Life: a slow breath, a rock with each step, a lean into each stride.
+    let still = (1.0 - hand.busy) * (1.0 - jab.abs().min(1.0));
+    let (idle, walking, running) = (gl[g::IDLE] * overall * still, gl[g::WALK] * overall * walk * still, gl[g::SPRINT] * overall * run * still);
+    let stride = motion.stride + if f.left { PI } else { 0.0 };
+    at[1] += (time * 1.7).sin() * 0.007 * idle + (stride * 2.0).cos() * 0.014 * walking + (stride * 2.0).cos().abs() * 0.016 * running;
+    tilt += (time * 1.1).sin() * 1.8 * idle + stride.sin() * 3.0 * walking + stride.sin() * 3.5 * running;
+    turn += (time * 0.8).cos() * 1.4 * idle + stride.cos() * 2.2 * walking + stride.cos() * 2.6 * running;
+    at[0] += s * stride.sin() * 0.012 * walking;
+    at[2] += stride.sin() * -0.035 * running;
+    // Heavy to turn: the point trails the look.
+    let look = gl[g::LOOK] * overall * (1.0 - hand.busy);
+    tilt -= motion.lag[1].clamp(-30.0, 30.0) * 0.35 * look;
+    turn -= motion.lag[0].clamp(-30.0, 30.0) * 0.45 * look;
+    // Poses of the body.
+    at[1] -= 0.05 * motion.sneak - motion.lift.clamp(-1.0, 1.0) * 0.07 * gl[g::JUMP];
+    at[1] -= 0.6 * (f.equip + f.lower).clamp(0.0, 1.0);
+    // A spear drawn from the hip: point swung up and out as it comes.
+    let draw = (f.equip + f.lower).clamp(0.0, 1.0) * gl[g::SWITCH];
+    tilt -= 40.0 * draw;
+    turn += 25.0 * draw;
+    // Gliding sweeps the hand back and lays the point flat.
+    at[2] += 0.10 * motion.glide;
+    tilt += 10.0 * motion.glide;
+
+    let at = [s * at[0], at[1], at[2]];
+    let grip = [s * f.grip[0], f.grip[1], f.grip[2]];
+    let mut core = Ops::default();
+    core.push(Op::T(at))
+        .push(Op::Ry(s * turn))
+        .push(Op::Rx(-tilt))
+        .push(Op::T([-grip[0], -grip[1], -grip[2]]));
+    // Turns and grows about the fist.
+    let about_fist = |t: V, r: V, k: f32| {
+        let mut o = Ops::default();
+        o.push(Op::T(t))
+            .push(Op::T(at))
+            .push(Op::Rx(r[0]))
+            .push(Op::Ry(r[1]))
+            .push(Op::Rz(r[2]))
+            .push(Op::S([k; 3]))
+            .push(Op::T([-at[0], -at[1], -at[2]]));
+        Affine::from_ops(&o)
+    };
+    let adjust = |v: &[f32]| about_fist([v[0], v[1], -v[2]], [v[3], v[4], v[5]], v[6]);
+    let placed = about_fist(t, r, gl[g::HAND_SCALE] * cfg.hands[f.hand][6]);
+    let steps = |a: Affine| {
+        let (t, r, k) = a.parts();
+        let mut o = rig::pose_ops(t, r);
+        o.push(Op::S([k; 3]));
+        o
+    };
+    let item = steps(placed.then(adjust(&profile[..7])).then(about_fist([0.0; 3], wrist, 1.0)).then(Affine::from_ops(&core)));
+    let arm = (gl[g::ARMS] > 0.5).then(|| {
+        let mut list = steps(placed.then(adjust(&cfg.arms[f.hand])));
+        list.extend(&rig::sized(&rig::arm_angled(f.left, at, 36.0, -54.0), [gl[g::ARM_X], gl[g::ARM_Y], gl[g::ARM_Z]]));
+        list
+    });
+    // If the item cannot be drawn here, the game's own goes where the hand is.
+    let (translation, rotation, scale) = placed.parts();
+    Out { translation, rotation, scale, arm, other: None, item: Some(item) }
 }
 
 #[cfg(test)]
@@ -870,6 +1034,28 @@ mod tests {
         f.item = 2;
         at(&mut h, &mut f, 1.5, false);
         assert!(off_fist(&cfg, &h, 1.55, true).is_none());
+    }
+
+    #[test]
+    fn walking_and_running_stay_gentle() {
+        // Quiet carries: small rocks, never a quick wobble.
+        for c in crate::config::CATEGORIES {
+            for run in [0.0, 1.0] {
+                let mut last: Option<gait::Gait> = None;
+                for i in 0..400 {
+                    let p = gait::Pace { time: 0.4, stride: i as f32 * 0.05, idle: 0.0, walk: 1.0 - run, run };
+                    let g = gait::gait(c.0, Kind::Generic, p);
+                    assert!(g.wrist.iter().all(|w| w.abs() < 50.0));
+                    if let Some(l) = last {
+                        for a in 0..3 {
+                            assert!((g.wrist[a] - l.wrist[a]).abs() < 1.2, "{:?} run {run}", c.0);
+                            assert!((g.t[a] - l.t[a]).abs() < 0.006, "{:?} run {run}", c.0);
+                        }
+                    }
+                    last = Some(g);
+                }
+            }
+        }
     }
 
     #[test]

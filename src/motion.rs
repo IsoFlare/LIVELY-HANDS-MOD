@@ -39,6 +39,7 @@ impl Track {
             climb: mix(a.climb, b.climb),
             sprint: mix(a.sprint, b.sprint),
             glide: mix(a.glide, b.glide),
+            spin: mix(a.spin, b.spin),
         }
     }
 
@@ -112,6 +113,7 @@ impl Track {
         m.climb = rig::ease(m.climb, flag(climbing), 0.3);
         m.sprint = rig::ease(m.sprint, flag(sprinting && !prone && !gliding), 0.3);
         m.glide = rig::ease(m.glide, flag(gliding), 0.2);
+        m.spin = rig::ease(m.spin, flag(pose == Some("spin_attack")), 0.35);
         Some(())
     }
 }
