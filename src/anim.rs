@@ -16,6 +16,8 @@ pub enum Act {
     Cast,
     Reel,
     Raise,
+    /// A shield lowered after blocking.
+    Lower,
     /// A spear let go of after a charge.
     Lunge,
 }
@@ -25,7 +27,8 @@ impl Act {
         match self {
             Act::Release | Act::Fire => 0.35,
             Act::Raise => 0.3,
-            Act::Throw => 0.4,
+            Act::Lower => 0.32,
+            Act::Throw => 0.5,
             Act::Lunge => 0.4,
             Act::Cast => 0.45,
             Act::Reel => 0.4,
@@ -92,6 +95,14 @@ pub struct HandState {
     act: Option<(Act, f32)>,
     switch_at: Option<f32>,
     busy: f32,
+    /// How far a trident is drawn back, eased so letting go does not jump.
+    charge: f32,
+    /// How far it is lowered to stay on screen while drawn.
+    aim: f32,
+    /// A spear's thrust last frame, and what it was when the current one began, so a
+    /// second thrust carries on from where the first was instead of snapping to rest.
+    last_jab: f32,
+    jab_from: f32,
     motion_t: V,
     motion_r: V,
     speed_t: V,
@@ -99,6 +110,12 @@ pub struct HandState {
     /// A hanging item's swing: pitch and roll, and how fast each changes.
     sway: [f32; 2],
     sway_speed: [f32; 2],
+    /// How much idle, walking and running show, and how fast each is changing.
+    weights: [f32; 3],
+    weight_speed: [f32; 3],
+    /// The game's equip value last frame, and the one drawn (raised and lowered at the chosen speeds).
+    equip_seen: f32,
+    equip_shown: f32,
 }
 
 /// The game's swing takes six ticks.
@@ -110,6 +127,34 @@ const PUNCH_SECONDS: f32 = 0.36;
 const COMBO_SECONDS: f32 = 1.1;
 
 impl HandState {
+    /// Follows the game's equip value (0 raised, 1 lowered) at its own speed.
+    /// The game says when to swap the item; this only changes how fast the hand
+    /// travels, so a faster lowering waits down for the swap and a slower raising
+    /// keeps rising after it. At the usual speeds it is the game's value itself.
+    fn track_equip(&mut self, e: f32, dt: f32, raise: f32, lower: f32) -> f32 {
+        let plain = (raise - 1.0).abs() < 1e-3 && (lower - 1.0).abs() < 1e-3;
+        if !self.seen || dt <= 0.0 || plain {
+            self.equip_shown = e;
+        } else {
+            let moving = e - self.equip_seen;
+            let (target, rate) = if moving > 0.0005 {
+                (1.0, lower)
+            } else if moving < -0.0005 {
+                (0.0, raise)
+            } else {
+                (e, raise)
+            };
+            // The game covers the whole way in about an eighth of a second.
+            let step = 8.0 * rate * dt;
+            let d = target - self.equip_shown;
+            self.equip_shown += d.clamp(-step, step);
+        }
+        if dt > 0.0 || !self.seen {
+            self.equip_seen = e;
+        }
+        self.equip_shown
+    }
+
     fn observe(&mut self, f: &Frame, swing_speed: f32, seconds: f32, combo: bool) {
         let same = self.seen && self.item == f.item;
         if self.seen && !same {
@@ -117,10 +162,14 @@ impl HandState {
             self.act = None;
             self.swing_at = None;
             (self.pose, self.from, self.step) = (moves::REST, moves::REST, 0);
+            (self.last_jab, self.jab_from) = (0.0, 0.0);
         }
         if same {
             if f.used == Use::Block && !self.blocking {
                 self.act = Some((Act::Raise, f.now));
+            }
+            if f.used != Use::Block && self.blocking {
+                self.act = Some((Act::Lower, f.now));
             }
             match (self.used, f.used) {
                 (Some(Use::Bow { ticks }), Use::None) if ticks > 3.0 => self.act = Some((Act::Release, f.now)),
@@ -153,6 +202,7 @@ impl HandState {
             let chained = combo && self.last_swing.is_some_and(|at| f.now - at < COMBO_SECONDS);
             self.step = if chained { self.step.wrapping_add(1) } else { 0 };
             (self.from, self.last_swing) = (self.pose, Some(f.now));
+            self.jab_from = self.last_jab;
             (self.swing_at, self.swing_length, self.punch) = (Some(f.now), seconds, f.empty);
         }
         self.blocking = f.used == Use::Block;
@@ -182,6 +232,20 @@ fn smooth_step(x: f32) -> f32 {
 }
 
 /// Wind back, snap through, bite, spring home: 0, -0.35, 1.12, 1, 0.
+/// A spear's thrust: a short draw back, then straight out and back, every joint easing
+/// (no sudden stop), so it stays precise instead of jerky.
+fn thrust(u: f32) -> f32 {
+    if u < 0.22 {
+        -0.25 * smooth_step(u / 0.22)
+    } else if u < 0.44 {
+        -0.25 + 1.25 * smooth_step((u - 0.22) / 0.22)
+    } else if u < 0.54 {
+        1.0
+    } else {
+        1.0 - smooth_step((u - 0.54) / 0.46)
+    }
+}
+
 fn strike(u: f32) -> f32 {
     if u < 0.18 {
         -0.35 * smooth_step(u / 0.18)
@@ -302,7 +366,9 @@ fn item_motion(f: &Frame, hand: &HandState, time: f32, amount: f32, actions: f32
         Category::Shovel | Category::Hoe => r[1] += wave(1.1) * 2.0 * calm,
         Category::Bow | Category::Crossbow => r[1] += s * wave(1.0) * 1.5 * calm,
         Category::Shield => t[1] += wave(0.9) * 0.012 * calm,
-        Category::Trident => r[2] += s * wave(1.0) * 2.5 * calm,
+        Category::Trident => r[2] += s * wave(0.8) * 2.5 * calm,
+        Category::Spear => r[1] += s * wave(1.6) * 1.4 * calm,
+        Category::Rod => r[1] += wave(1.4) * 1.0 * calm,
         Category::Food => t[1] += wave(2.2).max(0.0).powi(6) * 0.025 * calm,
         Category::Potion => {
             r[2] += wave(2.6) * 3.0 * calm;
@@ -349,27 +415,42 @@ fn item_motion(f: &Frame, hand: &HandState, time: f32, amount: f32, actions: f32
             t[1] -= (click * PI).sin() * 0.035 * actions;
         }
         Use::Block => {
+            // Brought up and in front, held square and steady. Not far towards the middle,
+            // so it stays clear of what the other hand carries.
             r[2] += s * -10.0 * hand.busy * actions;
+            r[0] -= 4.0 * hand.busy * actions;
             t[1] += 0.06 * hand.busy * actions;
-            t[0] += s * -0.08 * hand.busy * actions;
+            t[2] -= 0.04 * hand.busy * actions;
+            t[0] += s * -0.03 * hand.busy * actions;
         }
         Use::Trident { ticks } => {
-            let power = (ticks / 10.0).min(1.0);
-            t[2] += 0.08 * power * actions;
-            // Straining against the pull: the prongs shiver more as it charges.
-            t[0] += wave(43.0) * 0.004 * power * actions;
-            r[2] += s * wave(37.0) * 1.8 * power * actions;
+            let power = smooth_step(ticks / 10.0);
+            // Straining against the pull: the prongs shiver more as it charges, and a
+            // charge held for long enough trembles with the effort.
+            let held = ((ticks - 10.0) / 30.0).clamp(0.0, 1.0);
+            t[0] += wave(43.0) * (0.004 * power + 0.003 * held) * actions;
+            r[2] += s * wave(37.0) * (1.8 * power + 1.5 * held) * actions;
         }
         _ => {}
     }
 
+    // Drawn back a little more with every tick of the charge, leaning into it; it eases
+    // away after the throw instead of dropping, and the throw's kick carries on from it.
+    if f.kind == Kind::Trident {
+        t[2] += 0.16 * hand.charge * actions;
+        t[1] += 0.03 * hand.charge * actions;
+        r[0] -= 8.0 * hand.charge * actions;
+    }
     if let Some((act, at)) = hand.act {
         let u = (f.now - at) / act.seconds();
         if (0.0..1.0).contains(&u) {
             let kick = (u * PI).sin() * (1.0 - u) * actions;
+            // Heavy things start gently: the same shape, easing in from rest.
+            let soft = (u * PI).sin().powi(2) * (1.0 - u) * actions * 1.05;
             match act {
                 // The shield is shoved out as it comes up.
                 Act::Raise => {
+                    let kick = soft;
                     t[2] -= 0.22 * kick;
                     r[0] -= 12.0 * kick;
                 }
@@ -382,9 +463,20 @@ fn item_motion(f: &Frame, hand: &HandState, time: f32, amount: f32, actions: f32
                     t[1] += 0.10 * kick;
                     r[0] += 26.0 * kick;
                 }
+                // Heavy: driven out, the shoulder dropping into it and the weight carrying on.
                 Act::Throw => {
+                    let kick = soft;
                     t[2] -= 0.55 * kick;
+                    t[1] -= 0.10 * kick;
                     r[0] -= 45.0 * kick;
+                    r[2] += s * 14.0 * kick;
+                }
+                // The shield settles as it comes down, dipping a little and rocking back.
+                Act::Lower => {
+                    let kick = soft;
+                    t[1] -= 0.05 * kick;
+                    t[2] += 0.05 * kick;
+                    r[0] += 9.0 * kick;
                 }
                 Act::Lunge => {}
                 Act::Cast => {
@@ -414,13 +506,15 @@ fn item_motion(f: &Frame, hand: &HandState, time: f32, amount: f32, actions: f32
 }
 
 /// The flourish as a newly drawn item rises.
-fn switch_motion(f: &Frame, k: f32) -> (V, V) {
+fn switch_motion(f: &Frame, equip: f32, k: f32) -> (V, V) {
     let s = if f.left { -1.0 } else { 1.0 };
-    let e = (f.equip + f.lower).clamp(0.0, 1.0) * k;
+    let e = (equip + f.lower).clamp(0.0, 1.0) * k;
     let (t, r): (V, V) = match f.category {
         Category::Sword => ([0.0, 0.0, 0.0], [-55.0, 0.0, s * 70.0]),
         Category::Axe | Category::Pickaxe => ([0.0, 0.0, 0.0], [40.0, 0.0, s * 35.0]),
-        Category::Bow | Category::Crossbow | Category::Trident => ([0.0, 0.0, 0.1], [0.0, s * 55.0, s * 20.0]),
+        Category::Bow | Category::Crossbow => ([0.0, 0.0, 0.1], [0.0, s * 55.0, s * 20.0]),
+        // Heavy: it is lifted up through a deep arc.
+        Category::Trident => ([0.0, -0.05, 0.12], [-35.0, s * 40.0, s * 15.0]),
         Category::Shield => ([0.2, 0.0, 0.0], [0.0, s * -45.0, 0.0]),
         Category::Block => ([0.0, 0.0, 0.0], [0.0, s * 90.0, 0.0]),
         _ => ([0.0, 0.0, 0.0], [-18.0, 0.0, s * 30.0]),
@@ -460,31 +554,46 @@ pub fn compose(cfg: &Config, hand: &mut HandState, f: &Frame, motion: &Motion) -
         style = 0;
     }
     let seconds = if f.empty { PUNCH_SECONDS } else if style == 0 { SWING_SECONDS } else { MOVE_SECONDS };
+    let shown = hand.track_equip(f.equip, dt, gl[g::EQUIP_SPEED], gl[g::UNEQUIP_SPEED]);
     hand.observe(f, swing_speed, seconds, gl[g::COMBO] > 0.5);
 
     // Frame-rate independent blends.
     let toward = |rate: f32| 1.0 - (-dt * rate).exp();
     let busy_target = if f.used == Use::None || f.used == Use::Charged { 0.0 } else { 1.0 };
     hand.busy += (busy_target - hand.busy) * toward(12.0 * gl[g::TRANSITION]);
+    // A charge builds with the player's own pull, and lets go over a short moment.
+    let pulled = match f.used {
+        Use::Trident { ticks } => smooth_step(ticks / 10.0),
+        _ => 0.0,
+    };
+    let aimed = match f.used {
+        Use::Trident { ticks } => smooth_step(ticks / 5.0),
+        _ => 0.0,
+    };
+    hand.aim = if aimed > hand.aim { aimed } else { hand.aim + (aimed - hand.aim) * toward(9.0 * gl[g::TRANSITION]) };
+    hand.charge = if pulled > hand.charge { pulled } else { hand.charge + (pulled - hand.charge) * toward(9.0 * gl[g::TRANSITION]) };
 
     let mut m = *motion;
-    m.time = f.now * speed;
-    let overall = gl[g::INTENSITY] * profile[p::INTENSITY];
+    let amount = [gl[g::MAIN_AMOUNT], gl[g::OFF_AMOUNT]][f.hand.min(1)];
+    let tempo = [gl[g::MAIN_SPEED], gl[g::OFF_SPEED]][f.hand.min(1)];
+    m.time = f.now * speed * tempo * profile[p::TEMPO];
+    let overall = gl[g::INTENSITY] * profile[p::INTENSITY] * amount;
     let strength = Strength {
-        idle: gl[g::IDLE] * overall,
-        walk: gl[g::WALK] * overall,
+        idle: gl[g::IDLE] * overall * profile[p::IDLE],
+        walk: gl[g::WALK] * overall * profile[p::WALK],
         look: gl[g::LOOK] * overall,
         jump: gl[g::JUMP] * overall,
         swing: 0.0,
+        bob: gl[g::BOB],
     };
-    m.walk_sprint(gl[g::SPRINT] / gl[g::WALK].max(0.01));
+    m.walk_sprint(gl[g::SPRINT] * profile[p::SPRINT] / (gl[g::WALK] * profile[p::WALK]).max(0.01));
     m.sneak *= gl[g::SNEAK];
     m.swim *= gl[g::SWIM];
     m.crawl *= gl[g::SWIM];
     m.climb *= gl[g::CLIMB];
 
     let (mut t, mut r) =
-        rig::hand_motion(f.left, f.kind, &m, &strength, 0.0, 0.0, f.used != Use::None && f.used != Use::Charged);
+        rig::hand_motion(f.left, f.kind, &m, &strength, 0.0, 0.0, hand.busy);
     let mut add = |dt_: V, dr: V| {
         for i in 0..3 {
             t[i] += dt_[i];
@@ -497,17 +606,40 @@ pub fn compose(cfg: &Config, hand: &mut HandState, f: &Frame, motion: &Motion) -
     }
     // How this kind of thing is carried, quiet while it is used or swung.
     let u_now = hand.swing(f.now, swing_speed);
-    let quiet = (1.0 - hand.busy) * (1.0 - smooth_step(u_now.min(1.0 - u_now) * 6.0));
+    // A shield held up still moves with the body, only less.
+    let hold = if f.category == Category::Shield { 0.65 } else { 1.0 };
+    let quiet = (1.0 - hand.busy * hold) * (1.0 - smooth_step(u_now.min(1.0 - u_now) * 6.0));
     let mut wrist = [0.0f32; 3];
     if !f.empty && f.known_pose {
         let moving = motion.speed.min(1.0).max(0.0);
         let ground = (1.0 - motion.swim.max(motion.crawl).max(motion.climb)).clamp(0.0, 1.0) * quiet;
+        // Walking into running, stopping, a swing starting: each weight follows its target
+        // like a damped spring, so no change of state arrives as a kink.
+        let want = [
+            gl[g::IDLE] * profile[p::IDLE] * overall * quiet,
+            moving * (1.0 - motion.sprint.clamp(0.0, 1.0)) * gl[g::WALK] * profile[p::WALK] * overall * ground * gl[g::BOB],
+            motion.sprint.clamp(0.0, 1.0) * moving * gl[g::SPRINT] * profile[p::SPRINT] * overall * ground * gl[g::BOB],
+        ];
+        if hand.seen {
+            let omega = 12.0 * gl[g::TRANSITION].clamp(0.25, 3.0);
+            let steps = (dt * 120.0).ceil().max(1.0);
+            let h = dt / steps;
+            for _ in 0..steps as u32 {
+                for i in 0..3 {
+                    let a = omega * omega * (want[i] - hand.weights[i]) - 2.0 * omega * hand.weight_speed[i];
+                    hand.weight_speed[i] += a * h;
+                    hand.weights[i] = (hand.weights[i] + hand.weight_speed[i] * h).clamp(0.0, 4.0);
+                }
+            }
+        } else {
+            (hand.weights, hand.weight_speed) = (want, [0.0; 3]);
+        }
         let g = gait::gait(f.category, f.kind, Pace {
             time: m.time + f.hand as f32 * 3.1,
             stride: motion.stride + if f.left { PI } else { 0.0 },
-            idle: gl[g::IDLE] * overall * quiet,
-            walk: moving * (1.0 - motion.sprint.clamp(0.0, 1.0)) * gl[g::WALK] * overall * ground,
-            run: motion.sprint.clamp(0.0, 1.0) * moving * gl[g::SPRINT] * overall * ground,
+            idle: hand.weights[0],
+            walk: hand.weights[1],
+            run: hand.weights[2],
         });
         add([s * g.t[0], g.t[1], g.t[2]], [g.r[0], s * g.r[1], s * g.r[2]]);
         wrist = [g.wrist[0], s * g.wrist[1], s * g.wrist[2]];
@@ -524,11 +656,12 @@ pub fn compose(cfg: &Config, hand: &mut HandState, f: &Frame, motion: &Motion) -
 
     // Smoothness puts the hands on a spring, so they carry weight and settle
     // with a small bounce; 0 follows the motion exactly.
-    if dt == 0.0 || gl[g::SMOOTH] <= 0.0 {
+    let smooth = gl[g::SMOOTH] * profile[p::SMOOTH];
+    if dt == 0.0 || smooth <= 0.0 {
         (hand.motion_t, hand.motion_r) = (t, r);
         (hand.speed_t, hand.speed_r) = ([0.0; 3], [0.0; 3]);
     } else {
-        let stiff = 700.0 - 520.0 * gl[g::SMOOTH].min(1.0);
+        let stiff = 700.0 - 520.0 * smooth.min(1.0);
         // Nearly critical: it settles without swinging past and back.
         let damp = 1.85 * stiff.sqrt();
         // Short steps keep it stable at any frame rate.
@@ -547,8 +680,9 @@ pub fn compose(cfg: &Config, hand: &mut HandState, f: &Frame, motion: &Motion) -
 
     // Switching and hanging items follow the game's own timing, unsmoothed.
     if !f.empty {
-        let (st, sr) = switch_motion(f, gl[g::SWITCH]);
-        t[1] -= 0.6 * f.lower;
+        let (st, sr) = switch_motion(f, shown, gl[g::SWITCH]);
+        // The game drops the hand by its own equip value; this makes up the difference.
+        t[1] -= 0.6 * (f.lower + shown - f.equip);
         for i in 0..3 {
             t[i] += st[i];
             r[i] += sr[i];
@@ -588,11 +722,14 @@ pub fn compose(cfg: &Config, hand: &mut HandState, f: &Frame, motion: &Motion) -
     let custom = f.known_pose && !f.empty && f.used == Use::None;
     // A custom swing shudders as it lands.
     if custom && style != 0 && style != 7 {
-        t[1] += impact(u) * 0.026 * gl[g::ACTIONS];
-        r[2] += s * impact(u) * 2.5 * gl[g::ACTIONS];
+        // A spear is precise: it only shivers a little.
+        let shake = if f.kind == Kind::Spear { 0.3 } else { 1.0 };
+        t[1] += impact(u) * 0.026 * gl[g::ACTIONS] * shake;
+        r[2] += s * impact(u) * 2.5 * gl[g::ACTIONS] * shake;
     }
     let arms = gl[g::ARMS] > 0.5;
-    if arms && !f.empty && matches!(f.used, Use::None | Use::Charged | Use::Bow { .. }) {
+    // (A blocking shield keeps the game's own pose, so this eases away rather than cutting off.)
+    if arms && !f.empty && matches!(f.used, Use::None | Use::Charged | Use::Bow { .. } | Use::Block) {
         let up = rig::hold_offset(f.left, f.kind);
         for i in 0..3 {
             // In use, the item goes back to the game's own aim.
@@ -614,14 +751,18 @@ pub fn compose(cfg: &Config, hand: &mut HandState, f: &Frame, motion: &Motion) -
         }
         Use::Charged => [0.0, 0.08, 0.0],
         // Drawn back lower down, so the shaft and the fist stay on the screen.
-        Use::Trident { ticks } => {
-            let k = smooth_step(ticks / 5.0);
-            [s * 0.02 * k, -0.30 * k, 0.08 * k]
-        }
+        // (A thrown trident's aim eases away below, so letting go does not jump.)
         _ => [0.0; 3],
     };
     for i in 0..3 {
         t[i] += aim[i];
+    }
+    if f.kind == Kind::Trident && !f.empty && arms {
+        // Drawn back lower down, so the shaft and the fist stay on the screen.
+        let k = hand.aim;
+        t[0] += s * 0.02 * k;
+        t[1] += -0.30 * k;
+        t[2] += 0.08 * k;
     }
 
     if f.kind == Kind::Spear && !f.empty {
@@ -819,13 +960,14 @@ pub fn compose(cfg: &Config, hand: &mut HandState, f: &Frame, motion: &Motion) -
 ///
 /// The model stands upright. The fist is a quarter of the way up the shaft;
 /// the point is tipped forward from the vertical by `tilt` and turned in by `turn`.
-fn spear(cfg: &Config, hand: &HandState, f: &Frame, motion: &Motion, (t, r, wrist): (V, V, V), u: f32) -> Out {
+fn spear(cfg: &Config, hand: &mut HandState, f: &Frame, motion: &Motion, (t, r, wrist): (V, V, V), u: f32) -> Out {
     let gl = &cfg.global;
     let profile = &cfg.profiles[f.category as usize];
     let s = if f.left { -1.0 } else { 1.0 };
     let mix = |a: f32, b: f32, k: f32| a + (b - a) * k;
-    let overall = gl[g::INTENSITY] * profile[p::INTENSITY];
-    let time = f.now * gl[g::SPEED];
+    let overall = gl[g::INTENSITY] * profile[p::INTENSITY] * [gl[g::MAIN_AMOUNT], gl[g::OFF_AMOUNT]][f.hand.min(1)];
+    let tempo = [gl[g::MAIN_SPEED], gl[g::OFF_SPEED]][f.hand.min(1)];
+    let time = f.now * gl[g::SPEED] * tempo * profile[p::TEMPO];
     // Where the fist is (right hand), how far the point is tipped forward, how far turned in.
     let mut at = [0.50, -0.46, -0.70];
     let (mut tilt, mut turn) = (62.0, 10.0);
@@ -836,11 +978,12 @@ fn spear(cfg: &Config, hand: &HandState, f: &Frame, motion: &Motion, (t, r, wris
         tilt = mix(tilt, forward, k);
         turn = mix(turn, yaw, k);
     };
-    let moving = motion.speed.clamp(0.0, 1.0);
-    let run = motion.sprint.clamp(0.0, 1.0) * moving;
-    let walk = moving * (1.0 - motion.sprint.clamp(0.0, 1.0));
+    // How much of each way of moving is in the hand: the same springs as every other item,
+    // so walking into running and stopping never arrive as a kink.
+    let [idle_w, walk_w, run_w] = hand.weights;
+    let run = (run_w / (gl[g::SPRINT] * profile[p::SPRINT] * overall * gl[g::BOB]).max(1e-3)).clamp(0.0, 1.0);
     // Running: couched low, the point nearly level.
-    toward([0.48, -0.50, -0.66], 76.0, 6.0, run * gl[g::SPRINT].min(1.0));
+    toward([0.48, -0.50, -0.66], 76.0, 6.0, run);
     // Charging: levelled at the crosshair, drawn back as the charge builds.
     let charge = match f.used {
         Use::Spear { ticks } => smooth_step(ticks / 8.0),
@@ -848,8 +991,11 @@ fn spear(cfg: &Config, hand: &HandState, f: &Frame, motion: &Motion, (t, r, wris
     };
     toward([0.40, -0.32, -0.60 + 0.16 * charge], 86.0, 7.0, hand.busy);
     // The thrust: a draw back, then straight out along the shaft.
-    let jab = if u > 0.0 && u < 1.0 { strike(u) * gl[g::SWING_ANGLE] * profile[p::ANGLE] } else { 0.0 };
-    toward([0.34, -0.34, -0.70], 84.0, 9.0, jab.clamp(0.0, 1.0));
+    // A thrust begun before the last one finished carries on from where that was.
+    let fresh = thrust(u) * gl[g::SWING_ANGLE] * profile[p::ANGLE];
+    let jab = if hand.swing_at.is_some() && u < 1.0 { fresh + hand.jab_from * (1.0 - smooth_step(u / 0.35)) } else { 0.0 };
+    hand.last_jab = jab;
+    toward([0.34, -0.34, -0.70], 84.0, 9.0, smooth_step(jab));
     at[0] -= 0.05 * jab;
     at[2] -= 0.46 * jab;
     tilt += 6.0 * (-jab).max(0.0);
@@ -863,11 +1009,19 @@ fn spear(cfg: &Config, hand: &HandState, f: &Frame, motion: &Motion, (t, r, wris
             tilt += 5.0 * kick;
         }
     }
-    // Life: a slow breath, a rock with each step, a lean into each stride.
+    // Life: a quick light breath, a rock with each step, a lean into each stride.
     let still = (1.0 - hand.busy) * (1.0 - jab.abs().min(1.0));
-    let (idle, walking, running) = (gl[g::IDLE] * overall * still, gl[g::WALK] * overall * walk * still, gl[g::SPRINT] * overall * run * still);
+    let (idle, walking, running) = (idle_w * still, walk_w * still, run_w * still);
     let stride = motion.stride + if f.left { PI } else { 0.0 };
     at[1] += (time * 1.7).sin() * 0.007 * idle + (stride * 2.0).cos() * 0.014 * walking + (stride * 2.0).cos().abs() * 0.016 * running;
+    // Springy, ready to jab: the point works forward and back with each step.
+    at[2] += (stride * 2.0).cos() * 0.012 * walking;
+    // Agile: now and then a quick flick of the point, a twirl of the wrist, back to rest.
+    let (flick, u_f) = gait::fidget(time, 8.0, 1.2);
+    let flick = flick * idle.min(1.0) * still;
+    tilt += (u_f * std::f32::consts::TAU).sin() * 16.0 * flick;
+    turn += (u_f * std::f32::consts::TAU).cos() * 9.0 * flick;
+    at[1] += 0.018 * flick;
     tilt += (time * 1.1).sin() * 1.8 * idle + stride.sin() * 3.0 * walking + stride.sin() * 3.5 * running;
     turn += (time * 0.8).cos() * 1.4 * idle + stride.cos() * 2.2 * walking + stride.cos() * 2.6 * running;
     at[0] += s * stride.sin() * 0.012 * walking;
@@ -1034,6 +1188,83 @@ mod tests {
         f.item = 2;
         at(&mut h, &mut f, 1.5, false);
         assert!(off_fist(&cfg, &h, 1.55, true).is_none());
+    }
+
+    /// Walk, sprint, jump, land, sneak and stop, with the ramps the game's own
+    /// movement tracking produces: no pose may jump from one frame to the next.
+    #[test]
+    fn changing_between_movements_never_snaps() {
+        let cfg = Config::default();
+        let ramp = |t: f32, from: f32, secs: f32| ((t - from) / secs).clamp(0.0, 1.0);
+        let ease = |x: f32| x * x * (3.0 - 2.0 * x);
+        for (c, kind) in [(Category::Sword, Kind::Sword), (Category::Bow, Kind::Bow), (Category::Block, Kind::Hanging),
+            (Category::Spear, Kind::Spear), (Category::Trident, Kind::Trident), (Category::Food, Kind::Food), (Category::Shield, Kind::Shield),
+            (Category::Rod, Kind::Rod)] {
+            for left in [false, true] {
+                let mut h = HandState::default();
+                let mut f = frame();
+                (f.category, f.kind, f.left, f.hand) = (c, kind, left, left as usize);
+                // A snap is a sudden change of speed; a flourish is fast but smooth.
+                let mut last_points: Option<[V; 2]> = None;
+                let mut last_step: Option<[V; 2]> = None;
+                let mut stride = 0.0f32;
+                for i in 0..720 {
+                    let t = i as f32 / 60.0;
+                    f.now = t;
+                    // 0.5 s idle, walk 1-3 s, sprint 3-5 s, a jump at 4 s, sneak 6-8 s, stop.
+                    let walk = ease(ramp(t, 0.5, 0.4)) * (1.0 - ease(ramp(t, 8.0, 0.4)));
+                    let sprint = ease(ramp(t, 3.0, 0.4)) * (1.0 - ease(ramp(t, 5.0, 0.4)));
+                    let jump = if (4.0..4.6).contains(&t) { ((t - 4.0) / 0.6 * std::f32::consts::PI).sin() } else { 0.0 };
+                    let sneak = ease(ramp(t, 6.0, 0.3)) * (1.0 - ease(ramp(t, 8.0, 0.3)));
+                    stride += (walk * (1.0 + 0.3 * sprint)) * 11.0 / 60.0;
+                    let m = Motion { speed: walk * (1.0 + 0.3 * sprint), sprint, stride, lift: jump * 0.4, sneak, time: t, ..Motion::default() };
+                    let out = compose(&cfg, &mut h, &f, &m);
+                    // Follow two points on the item (not the pose's own numbers, which swing
+                    // widely for a plain spin): a snap is a sudden change of their speed.
+                    let mut ops = rig::pose_ops(out.translation, out.rotation);
+                    ops.push(Op::S([out.scale; 3]));
+                    let at = Affine::from_ops(&ops);
+                    let points = [at.point([0.15, 0.15, 0.15]), at.point([-0.15, 0.1, -0.2])];
+                    if let Some(before) = &last_points {
+                        let step = [0, 1].map(|k| [0, 1, 2].map(|a| points[k][a] - before[k][a]));
+                        if let Some(older) = &last_step {
+                            for k in 0..2 {
+                                for a in 0..3 {
+                                    assert!((step[k][a] - older[k][a]).abs() < 0.012, "{c:?} {kind:?} left {left} t={t:.2} point {k} axis {a}: moved {:?} then {:?}", older[k], step[k]);
+                                }
+                            }
+                        }
+                        last_step = Some(step);
+                    }
+                    last_points = Some(points);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_mirrored_placement_is_the_true_reflection() {
+        use crate::config::mirrored;
+        // The same steps `compose` takes to place a hand: shift, then turn and grow about the grip.
+        let place = |v: &[f32; 7], grip: V| {
+            let mut o = Ops::default();
+            o.push(Op::T([v[0], v[1], -v[2]]))
+                .push(Op::T(grip))
+                .push(Op::Rx(v[3]))
+                .push(Op::Ry(v[4]))
+                .push(Op::Rz(v[5]))
+                .push(Op::S([v[6]; 3]))
+                .push(Op::T([-grip[0], -grip[1], -grip[2]]));
+            Affine::from_ops(&o)
+        };
+        let v = [0.17, -0.08, 0.21, 23.0, 41.0, -33.0, 1.25];
+        let (grip, point) = ([0.3, -0.2, -0.1], [0.11, 0.4, -0.35]);
+        let flip = |p: V| [-p[0], p[1], p[2]];
+        let there = place(&v, grip).point(point);
+        let back = place(&mirrored(&v), flip(grip)).point(flip(point));
+        for i in 0..3 {
+            assert!((flip(there)[i] - back[i]).abs() < 1e-5, "axis {i}: {there:?} vs {back:?}");
+        }
     }
 
     #[test]
@@ -1245,4 +1476,420 @@ mod tests {
             }
         }
     }
+
+    /// Runs a hand for two seconds of steady walking and returns its last pose.
+    fn walked(cfg: &Config, hand: usize, kind: (Category, Kind)) -> (V, V) {
+        let mut h = HandState::default();
+        let mut f = frame();
+        (f.category, f.kind, f.hand, f.left) = (kind.0, kind.1, hand, hand == 1);
+        let mut out = None;
+        for i in 0..120 {
+            f.now = i as f32 / 60.0;
+            let m = Motion { speed: 1.0, stride: f.now * 11.0, time: f.now, ..Motion::default() };
+            out = Some(compose(cfg, &mut h, &f, &m));
+        }
+        let o = out.unwrap();
+        (o.translation, o.rotation)
+    }
+
+    fn differs(a: (V, V), b: (V, V)) -> bool {
+        (0..3).any(|i| (a.0[i] - b.0[i]).abs() > 1e-4 || (a.1[i] - b.1[i]).abs() > 1e-3)
+    }
+
+    #[test]
+    fn every_new_motion_setting_changes_the_pose() {
+        let base = Config::default();
+        let sword = (Category::Sword, Kind::Sword);
+        let reference = [walked(&base, 0, sword), walked(&base, 1, sword)];
+        for (index, to) in [(g::BOB, 0.0), (g::MAIN_AMOUNT, 0.0), (g::MAIN_SPEED, 1.4)] {
+            let mut c = base.clone();
+            c.global[index] = to;
+            assert!(differs(walked(&c, 0, sword), reference[0]), "{} did nothing to the main hand", crate::config::GLOBAL[index].key);
+        }
+        for (index, to) in [(g::BOB, 0.0), (g::OFF_AMOUNT, 0.0), (g::OFF_SPEED, 1.4)] {
+            let mut c = base.clone();
+            c.global[index] = to;
+            assert!(differs(walked(&c, 1, sword), reference[1]), "{} did nothing to the off hand", crate::config::GLOBAL[index].key);
+        }
+        let mut c = base.clone();
+        c.profiles[Category::Sword as usize][p::TEMPO] = 1.4;
+        assert!(differs(walked(&c, 0, sword), reference[0]), "tempo did nothing");
+    }
+
+    #[test]
+    fn the_amount_and_tempo_of_one_hand_leave_the_other_alone() {
+        let sword = (Category::Sword, Kind::Sword);
+        let base = Config::default();
+        let mut c = base.clone();
+        c.global[g::MAIN_AMOUNT] = 0.0;
+        c.global[g::MAIN_SPEED] = 1.5;
+        assert!(!differs(walked(&c, 1, sword), walked(&base, 1, sword)));
+    }
+
+    /// The hand's height while the game lowers it from 0 to 1 and raises it again.
+    fn equip_heights(cfg: &Config) -> Vec<f32> {
+        let mut h = HandState::default();
+        let mut f = frame();
+        let mut heights = vec![];
+        for i in 0..90 {
+            f.now = i as f32 / 60.0;
+            // The game: lowers over eight frames from frame 10, raises over eight from frame 40.
+            f.equip = if i < 10 { 0.0 } else if i < 18 { (i - 10) as f32 / 8.0 } else if i < 40 { 1.0 } else if i < 48 { 1.0 - (i - 40) as f32 / 8.0 } else { 0.0 };
+            let out = compose(cfg, &mut h, &f, &Motion { time: f.now, ..Motion::default() });
+            heights.push(out.translation[1]);
+        }
+        heights
+    }
+
+    #[test]
+    fn raise_and_lower_speed_change_the_travel_not_the_ends() {
+        let base = still();
+        let plain = equip_heights(&base);
+        let mut quick = base.clone();
+        quick.global[g::UNEQUIP_SPEED] = 3.0;
+        quick.global[g::EQUIP_SPEED] = 3.0;
+        let mut slow = base.clone();
+        slow.global[g::EQUIP_SPEED] = 0.5;
+        let (quick, slow) = (equip_heights(&quick), equip_heights(&slow));
+        // Halfway down, the quick hand is lower; halfway up, the quick hand is higher.
+        assert!(quick[13] < plain[13] - 0.02, "{} {}", quick[13], plain[13]);
+        assert!(quick[44] > plain[44] + 0.02, "{} {}", quick[44], plain[44]);
+        // A slow raise is still on its way when the game has finished.
+        assert!(slow[48] < plain[48] - 0.02, "{} {}", slow[48], plain[48]);
+        // Same place before, while lowered and long after.
+        for i in [5, 25, 89] {
+            assert!((quick[i] - plain[i]).abs() < 1e-4 && (slow[i] - plain[i]).abs() < 1e-4, "frame {i}");
+        }
+    }
+
+    #[test]
+    fn the_hand_never_jumps_while_raising_or_lowering() {
+        let mut c = still();
+        for (up, down) in [(0.4, 1.0), (3.0, 3.0), (1.0, 2.0), (0.4, 3.0)] {
+            c.global[g::EQUIP_SPEED] = up;
+            c.global[g::UNEQUIP_SPEED] = down;
+            let heights = equip_heights(&c);
+            for pair in heights.windows(2) {
+                // 0.6 for the whole way in at least a sixth of a second is the fastest it may go.
+                assert!((pair[1] - pair[0]).abs() < 0.6 / 3.0 + 0.02, "speeds {up} {down}: {} to {}", pair[0], pair[1]);
+            }
+        }
+    }
+
+    /// Two points on the item, to follow how it moves.
+    fn probes(out: &Out) -> [V; 2] {
+        // A spear is drawn by the mod itself: follow that, not the pose handed to the game.
+        let ops = out.item.unwrap_or_else(|| {
+            let mut ops = rig::pose_ops(out.translation, out.rotation);
+            ops.push(Op::S([out.scale; 3]));
+            ops
+        });
+        let at = Affine::from_ops(&ops);
+        [at.point([0.15, 0.15, 0.15]), at.point([-0.15, 0.1, -0.2])]
+    }
+
+    fn held(category: Category, kind: Kind) -> Frame {
+        Frame { category, kind, ..frame() }
+    }
+
+    /// Runs `frames` frames at 60 fps with `used` in the hand, from `start` seconds, and
+    /// returns what each frame composed.
+    fn play(cfg: &Config, h: &mut HandState, f: &mut Frame, m: &Motion, start: f32, frames: usize, used: Use) -> Vec<Out> {
+        f.used = used;
+        (0..frames)
+            .map(|i| {
+                f.now = start + i as f32 / 60.0;
+                compose(cfg, h, f, &Motion { time: f.now, ..*m })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_spear_obeys_each_hands_amount_and_tempo_and_its_own_item_settings() {
+        let spear = (Category::Spear, Kind::Spear);
+        let base = Config::default();
+        let reference = [walked(&base, 0, spear), walked(&base, 1, spear)];
+        for (hand, index, to) in [(0, g::MAIN_AMOUNT, 0.0), (0, g::MAIN_SPEED, 1.4), (1, g::OFF_AMOUNT, 0.0), (1, g::OFF_SPEED, 0.6), (0, g::BOB, 0.0)] {
+            let mut c = base.clone();
+            c.global[index] = to;
+            assert!(differs(walked(&c, hand, spear), reference[hand]), "{} did nothing to the spear", crate::config::GLOBAL[index].key);
+        }
+        let spear_slot = Category::Spear as usize;
+        for (field, to) in [(p::TEMPO, 1.5), (p::INTENSITY, 0.2), (p::WALK, 0.0), (p::SMOOTH, 0.0)] {
+            let mut c = base.clone();
+            c.profiles[spear_slot][field] = to;
+            assert!(differs(walked(&c, 0, spear), reference[0]), "{} did nothing to the spear", crate::config::PROFILE[field].key);
+        }
+        // Another category's settings leave it alone.
+        let mut c = base.clone();
+        c.profiles[Category::Trident as usize][p::INTENSITY] = 0.0;
+        assert!(!differs(walked(&c, 0, spear), reference[0]));
+    }
+
+    #[test]
+    fn every_per_item_motion_setting_changes_the_pose() {
+        let base = Config::default();
+        for (category, kind) in [(Category::Sword, Kind::Sword), (Category::Trident, Kind::Trident), (Category::Shield, Kind::Shield), (Category::Bow, Kind::Bow)] {
+            let reference = walked(&base, 0, (category, kind));
+            for (field, to) in [(p::IDLE, 0.0), (p::WALK, 0.0), (p::SPRINT, 0.0), (p::SMOOTH, 0.0), (p::TEMPO, 1.5)] {
+                if field == p::SPRINT {
+                    continue; // walking only; sprinting is checked below
+                }
+                let mut c = base.clone();
+                c.profiles[category as usize][field] = to;
+                assert!(differs(walked(&c, 0, (category, kind)), reference), "{category:?} {}", crate::config::PROFILE[field].key);
+            }
+        }
+        // Sprinting: its own motion setting.
+        let run = |c: &Config| {
+            let mut h = HandState::default();
+            let mut f = held(Category::Sword, Kind::Sword);
+            let m = Motion { speed: 1.3, sprint: 1.0, stride: 3.0, ..Motion::default() };
+            let outs = play(c, &mut h, &mut f, &m, 0.0, 90, Use::None);
+            let o = outs.last().unwrap();
+            (o.translation, o.rotation)
+        };
+        let mut c = base.clone();
+        c.profiles[Category::Sword as usize][p::SPRINT] = 0.0;
+        assert!(differs(run(&c), run(&base)));
+    }
+
+    #[test]
+    fn a_trident_is_heavier_than_a_spear() {
+        let c = Config::default();
+        let (spear, trident) = (Category::Spear as usize, Category::Trident as usize);
+        // Slower to idle and settling more slowly.
+        assert!(c.profiles[trident][p::TEMPO] < c.profiles[spear][p::TEMPO]);
+        assert!(c.profiles[trident][p::SMOOTH] > c.profiles[spear][p::SMOOTH]);
+        // A trident's walk puts more motion into its step than the spear's light rock.
+        let travel = |category, kind| {
+            let mut h = HandState::default();
+            let mut f = held(category, kind);
+            let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+            let mut stride = 0.0f32;
+            for i in 0..240 {
+                f.now = i as f32 / 60.0;
+                stride += 11.0 / 60.0;
+                let out = compose(&c, &mut h, &f, &Motion { speed: 1.0, stride, time: f.now, ..Motion::default() });
+                if i > 90 {
+                    let p = probes(&out)[0];
+                    for a in 0..3 {
+                        lo[a] = lo[a].min(p[a]);
+                        hi[a] = hi[a].max(p[a]);
+                    }
+                }
+            }
+            (0..3).map(|a| hi[a] - lo[a]).sum::<f32>()
+        };
+        let (light, heavy) = (travel(Category::Spear, Kind::Spear), travel(Category::Trident, Kind::Trident));
+        assert!(light > 0.0 && heavy > 0.0 && (heavy - light).abs() > 0.004, "the same walk: {light} and {heavy}");
+        // And a different one at rest.
+        let mut hs = HandState::default();
+        let mut ht = HandState::default();
+        let (mut fs, mut ft) = (held(Category::Spear, Kind::Spear), held(Category::Trident, Kind::Trident));
+        let a = play(&c, &mut hs, &mut fs, &Motion::default(), 0.0, 30, Use::None).pop().unwrap();
+        let b = play(&c, &mut ht, &mut ft, &Motion::default(), 0.0, 30, Use::None).pop().unwrap();
+        assert!(differs((a.translation, a.rotation), (b.translation, b.rotation)));
+    }
+
+    #[test]
+    fn charging_a_trident_draws_it_back_steadily() {
+        let c = Config::default();
+        let height_after = |ticks: f32| {
+            let mut h = HandState::default();
+            let mut f = held(Category::Trident, Kind::Trident);
+            let outs = play(&c, &mut h, &mut f, &Motion::default(), 0.0, 40, Use::Trident { ticks });
+            let o = outs.last().unwrap();
+            (o.translation[2], probes(o)[0][2])
+        };
+        let mut last = height_after(0.0).0;
+        for ticks in [2.0, 4.0, 6.0, 8.0, 10.0] {
+            let now = height_after(ticks).0;
+            assert!(now > last - 1e-4, "ticks {ticks}: {now} after {last}");
+            last = now;
+        }
+        assert!(height_after(10.0).0 > height_after(0.0).0 + 0.12);
+        // Held longer, it only trembles: no further pull.
+        assert!((height_after(40.0).0 - height_after(10.0).0).abs() < 0.02);
+    }
+
+    /// Follows two points on the item through `outs` and reports the biggest change of
+    /// their speed from one frame to the next.
+    fn roughest(outs: &[Out], ignore: &[usize]) -> f32 {
+        let mut worst = 0.0f32;
+        let (mut prev, mut prev_step): (Option<[V; 2]>, Option<[V; 2]>) = (None, None);
+        for out in outs {
+            let pts = probes(out);
+            if let Some(b) = prev {
+                let step = [0, 1].map(|k| [0, 1, 2].map(|a| pts[k][a] - b[k][a]));
+                let here = outs.iter().position(|o| std::ptr::eq(o, out)).unwrap_or(0);
+                // The game changes its own pose in one go when a use starts or ends; that is not ours.
+                let skipped = ignore.iter().any(|&i| here == i || here == i + 1);
+                if let Some(older) = prev_step.filter(|_| !skipped) {
+                    for k in 0..2 {
+                        for a in 0..3 {
+                            let d = (step[k][a] - older[k][a]).abs();
+                            if d > worst {
+                                worst = d;
+                            }
+                        }
+                    }
+                }
+                prev_step = Some(step);
+            }
+            prev = Some(pts);
+        }
+        worst
+    }
+
+    /// How abruptly the item's acceleration changes: a pop shows as a spike here even
+    /// in a fast, deliberate motion, which a plain change of speed cannot tell from a hit.
+    fn jerkiest(outs: &[Out]) -> (f32, usize) {
+        let pts: Vec<[V; 2]> = outs.iter().map(probes).collect();
+        let mut worst = (0.0f32, 0);
+        for i in 3..pts.len() {
+            for k in 0..2 {
+                for a in 0..3 {
+                    // Third difference of position.
+                    let d = pts[i][k][a] - 3.0 * pts[i - 1][k][a] + 3.0 * pts[i - 2][k][a] - pts[i - 3][k][a];
+                    if d.abs() > worst.0 {
+                        worst = (d.abs(), i);
+                    }
+                }
+            }
+        }
+        worst
+    }
+
+    /// Charging, throwing and coming back to rest: no jump anywhere, and the hand ends where it began.
+    #[test]
+    fn a_trident_throw_flows_and_returns_to_rest() {
+        for cfg in [Config::default(), still()] {
+            for left in [false, true] {
+                let mut h = HandState::default();
+                let mut f = held(Category::Trident, Kind::Trident);
+                (f.left, f.hand) = (left, left as usize);
+                // At 60 fps: rest, two seconds of charging (a tick every three frames), let go, rest.
+                let mut all = Vec::new();
+                for i in 0..420 {
+                    f.now = i as f32 / 60.0;
+                    f.used = if (60..180).contains(&i) { Use::Trident { ticks: (i - 60) as f32 / 3.0 } } else { Use::None };
+                    all.push(compose(&cfg, &mut h, &f, &Motion { time: f.now, ..Motion::default() }));
+                }
+                // The game's own pose jumps when the charge starts (frame 60) and ends (frame 180).
+                let worst = roughest(&all, &[60, 180]);
+                assert!(worst < 0.03, "left {left}: the speed changed by {worst} in one frame");
+                if cfg == still() {
+                    let (a, z) = (probes(&all[59]), probes(all.last().unwrap()));
+                    for k in 0..2 {
+                        for ax in 0..3 {
+                            assert!((a[k][ax] - z[k][ax]).abs() < 0.01, "left {left}: began {:?} ended {:?}", a[k], z[k]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_shield_comes_up_and_lowers_smoothly_and_settles() {
+        for cfg in [Config::default(), still()] {
+            for left in [false, true] {
+                let mut h = HandState::default();
+                let mut f = held(Category::Shield, Kind::Shield);
+                (f.left, f.hand) = (left, left as usize);
+                let mut all = Vec::new();
+                for i in 0..360 {
+                    f.now = i as f32 / 60.0;
+                    f.used = if (60..120).contains(&i) { Use::Block } else { Use::None };
+                    all.push(compose(&cfg, &mut h, &f, &Motion { time: f.now, ..Motion::default() }));
+                }
+                let (rest, raised, end) = (probes(&all[59]), probes(&all[119]), probes(all.last().unwrap()));
+                let moved: f32 = (0..3).map(|a| (raised[0][a] - rest[0][a]).abs()).sum();
+                assert!(moved > 0.03, "left {left}: barely moved ({moved})");
+                // No snap on the way up or down.
+                let worst = roughest(&all, &[]);
+                // (An ease starts at its fastest, so a little change of speed is its nature; a pop is far more.)
+                assert!(worst < 0.02, "left {left}: the speed changed by {worst} in one frame");
+                // With the idle breathing off, it comes back to exactly where it was.
+                if cfg == still() {
+                    for a in 0..3 {
+                        assert!((end[0][a] - rest[0][a]).abs() < 0.01, "left {left}: settled at {:?}, began at {:?}", end[0], rest[0]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_raised_shield_stays_clear_of_the_other_hand() {
+        let c = Config::default();
+        // The shield in the off hand: its pose while blocking must not cross towards the middle.
+        let mut h = HandState::default();
+        let mut f = held(Category::Shield, Kind::Shield);
+        (f.left, f.hand) = (true, 1);
+        let rest = play(&c, &mut h, &mut f, &Motion::default(), 0.0, 60, Use::None).pop().unwrap();
+        let up = play(&c, &mut h, &mut f, &Motion::default(), 1.0, 60, Use::Block).pop().unwrap();
+        // Positive is towards the middle for the off hand.
+        assert!(up.translation[0] - rest.translation[0] < 0.05, "{:?} to {:?}", rest.translation, up.translation);
+    }
+
+    #[test]
+    fn a_blocking_shield_still_moves_with_the_body() {
+        let c = Config::default();
+        let blocked = |walk: f32| {
+            let mut h = HandState::default();
+            let mut f = held(Category::Shield, Kind::Shield);
+            let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+            let mut stride = 0.0f32;
+            for i in 0..240 {
+                f.now = i as f32 / 60.0;
+                f.used = Use::Block;
+                stride += walk * 11.0 / 60.0;
+                let out = compose(&c, &mut h, &f, &Motion { speed: walk, stride, time: f.now, ..Motion::default() });
+                if i > 120 {
+                    let y = probes(&out)[0][1];
+                    lo = lo.min(y);
+                    hi = hi.max(y);
+                }
+            }
+            hi - lo
+        };
+        // Walking while blocking shows some motion, not a frozen shield, but stays well under a free walk.
+        let (still, walking) = (blocked(0.0), blocked(1.0));
+        assert!(walking > still + 0.002, "{still} {walking}");
+    }
+
+    #[test]
+    fn a_spear_thrust_starts_and_ends_at_rest_and_never_snaps() {
+        for cfg in [Config::default(), still()] {
+            let mut h = HandState::default();
+            let mut f = held(Category::Spear, Kind::Spear);
+            // At 60 fps: rest, a thrust, another thrust a moment later, then rest.
+            let mut all = Vec::new();
+            for i in 0..480 {
+                f.now = i as f32 / 60.0;
+                f.poke = i == 60 || i == 80;
+                all.push(compose(&cfg, &mut h, &f, &Motion { time: f.now, ..Motion::default() }));
+            }
+            // A thrust is fast on purpose, so its speed changes a lot from frame to frame; a pop
+            // (the old restart from rest was 0.25 to 0.5) is far more, and shows in the jerk.
+            let worst = roughest(&all, &[]);
+            assert!(worst < 0.15, "the speed changed by {worst} in one frame");
+            let (jerk, at) = jerkiest(&all);
+            assert!(jerk < 0.12, "frame {at}: the acceleration jumped by {jerk}");
+            let rest = probes(&all[59])[0];
+            // It went forward (further away, negative z) and came back.
+            let reach = all.iter().map(|o| probes(o)[0][2]).fold(f32::MAX, f32::min);
+            assert!(rest[2] - reach > 0.15, "the thrust went {} forward", rest[2] - reach);
+            if cfg == still() {
+                let end = probes(all.last().unwrap())[0];
+                for a in 0..3 {
+                    assert!((end[a] - rest[a]).abs() < 0.02, "ended {end:?}, began {rest:?}");
+                }
+            }
+        }
+    }
+
+
 }

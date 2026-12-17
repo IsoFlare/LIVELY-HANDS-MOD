@@ -25,11 +25,12 @@ pub struct Pace {
     pub run: f32,
 }
 
-/// A short flourish every `every` seconds of standing: 0 to 1 while it plays.
-fn fidget(time: f32, every: f32, lasts: f32) -> (f32, f32) {
+/// A short flourish every `every` seconds of standing: how far in it is (0 to 1, eased
+/// so it starts and ends at rest), and how far through it is.
+pub fn fidget(time: f32, every: f32, lasts: f32) -> (f32, f32) {
     let u = ((time % every) - (every - lasts)) / lasts;
     if (0.0..1.0).contains(&u) {
-        ((u * std::f32::consts::PI).sin(), u)
+        ((u * std::f32::consts::PI).sin().powi(2), u)
     } else {
         (0.0, 0.0)
     }
@@ -87,10 +88,10 @@ pub fn gait(category: Category, kind: Kind, p: Pace) -> Gait {
 
     match category {
         Category::Sword => {
-            let (f, u) = fidget(p.time, 7.0, 1.1);
+            let (f, u) = fidget(p.time, 7.0, 1.5);
             add(&mut o, p.idle, z, [breathe(1.1) * 1.2, 0.0, 0.0], [0.0, 0.0, breathe(1.4) * 2.0]);
             // A twirl of the wrist.
-            add(&mut o, rest, [0.0, f * 0.05, 0.0], z, [0.0, (u * TAU).sin() * 35.0 * f, f * 28.0]);
+            add(&mut o, rest, [0.0, f * 0.05, 0.0], z, [0.0, (u * TAU).sin() * 28.0 * f, f * 22.0]);
             add(&mut o, p.walk, [step * 0.008, bob * 0.006, 0.0], z, [0.0, 0.0, step * 2.0]);
             // Blade trails low and out, ready to cut.
             add(&mut o, p.run, [-0.04 + step * 0.012, 0.06 + bob * 0.012, step * -0.030], [step * 2.5, -10.0, 6.0], [-10.0, 14.0, 24.0]);
@@ -105,10 +106,10 @@ pub fn gait(category: Category, kind: Kind, p: Pace) -> Gait {
             add(&mut o, p.run, [-0.06, 0.12 + bob * 0.014, -0.04], [4.0 + step * 2.0, 0.0, 4.0], [20.0, 0.0, 20.0]);
         }
         Category::Pickaxe => {
-            let (f, u) = fidget(p.time, 6.5, 0.8);
+            let (f, u) = fidget(p.time, 6.5, 1.3);
             add(&mut o, p.idle, z, [breathe(1.2) * 1.2, 0.0, 0.0], [0.0, breathe(0.8) * 3.0, 0.0]);
             // Two light taps.
-            add(&mut o, rest, z, [-(u * TAU * 2.0).sin().abs() * 9.0 * f, 0.0, 0.0], [-(u * TAU * 2.0).sin().abs() * 14.0 * f, 0.0, 0.0]);
+            add(&mut o, rest, z, [-(u * TAU * 2.0).sin().powi(2) * 9.0 * f, 0.0, 0.0], [-(u * TAU * 2.0).sin().powi(2) * 14.0 * f, 0.0, 0.0]);
             add(&mut o, p.walk, [0.0, bob * 0.008, step * 0.010], [step * 1.8, 0.0, 0.0], z);
             // Carried across the body.
             add(&mut o, p.run, [-0.14 + step * 0.015, 0.04 + bob * 0.014, -0.03], [0.0, 12.0, 14.0], [8.0 + step * 2.0, 20.0, 30.0]);
@@ -144,16 +145,17 @@ pub fn gait(category: Category, kind: Kind, p: Pace) -> Gait {
             add(&mut o, p.run, [-0.10, 0.10 + bob * 0.014, -0.08], [step * 1.5, -14.0, 4.0], z);
         }
         Category::Trident => {
-            add(&mut o, p.idle, [0.0, breathe(1.0) * 0.007, 0.0], z, [0.0, breathe(0.7) * 4.0, breathe(1.0) * 1.0]);
-            add(&mut o, p.walk, [0.0, bob * 0.009, step * 0.012], [step * 1.2, 0.0, 0.0], z);
-            // Lowered and carried forward like a lance.
-            add(&mut o, p.run, [-0.02, -0.01 + bob * 0.012, step * -0.030], [-6.0, 4.0, 0.0], [-42.0, 0.0, 6.0]);
+            // Heavy: a slow, deep breath, and a weight that settles on every step.
+            add(&mut o, p.idle, [0.0, breathe(0.7) * 0.011, 0.0], [breathe(0.7) * 1.4, 0.0, 0.0], [0.0, breathe(0.5) * 5.0, breathe(0.7) * 1.5]);
+            add(&mut o, p.walk, [step * 0.010, bob * 0.013, step * 0.016], [step * 1.9, 0.0, step * 1.1], z);
+            // Lowered and carried forward like a lance, each stride landing with weight.
+            add(&mut o, p.run, [-0.02, -0.01 + bob * 0.018, step * -0.034], [-6.0 + bob * 1.6, 4.0, 0.0], [-42.0, 0.0, 6.0]);
         }
         Category::Food => {
-            let (f, u) = fidget(p.time, 5.5, 0.8);
+            let (f, u) = fidget(p.time, 6.5, 1.6);
             add(&mut o, p.idle, [0.0, breathe(1.6) * 0.005, 0.0], z, [0.0, breathe(0.9) * 5.0, 0.0]);
             // Tossed up and caught.
-            add(&mut o, rest, [0.0, (u * std::f32::consts::PI).sin() * 0.10 * f.ceil(), 0.0], z, [u * 360.0, 0.0, 0.0]);
+            add(&mut o, rest, [0.0, f * 0.10, 0.0], z, [u * u * (3.0 - 2.0 * u) * 360.0, 0.0, 0.0]);
             add(&mut o, p.walk, [step * 0.005, bob * 0.010, 0.0], z, [0.0, 0.0, step * 2.0]);
             // Clutched close.
             add(&mut o, p.run, [-0.08, 0.01 + bob * 0.016, 0.04], [0.0, 0.0, 6.0], [0.0, step * 3.0, 0.0]);
@@ -175,6 +177,17 @@ pub fn gait(category: Category, kind: Kind, p: Pace) -> Gait {
             add(&mut o, p.walk, [step * 0.005, bob * 0.009, 0.0], z, [0.0, step * 2.0, 0.0]);
             // Tucked under the arm.
             add(&mut o, p.run, [0.05, -0.02 + bob * 0.016, step * -0.020], [step * 2.0, 0.0, -5.0], [14.0, 18.0, -8.0]);
+        }
+        // Reached only for a spear or rod the mod does not recognise by shape.
+        Category::Spear => {
+            add(&mut o, p.idle, [0.0, breathe(1.4) * 0.006, 0.0], z, [breathe(1.9) * 2.5, 0.0, 0.0]);
+            add(&mut o, p.walk, [step * 0.006, bob * 0.008, 0.0], z, [step * 2.2, 0.0, 0.0]);
+            add(&mut o, p.run, [0.0, bob * 0.012, step * -0.026], [step * 2.0, 0.0, 0.0], [-18.0, 0.0, 0.0]);
+        }
+        Category::Rod => {
+            add(&mut o, p.idle, z, z, [breathe(1.2) * 3.0, 0.0, breathe(0.8) * 2.5]);
+            add(&mut o, p.walk, [0.0, bob * 0.006, 0.0], z, [step * 2.5, 0.0, 0.0]);
+            add(&mut o, p.run, [0.02, -0.02 + bob * 0.010, 0.05], [8.0, -8.0, 0.0], [26.0 + step * 3.0, 0.0, -10.0]);
         }
         Category::Other => {
             add(&mut o, p.idle, z, z, [0.0, breathe(1.4) * 3.0, breathe(0.9) * 2.0]);
@@ -199,6 +212,38 @@ mod tests {
                 assert!(all[i] != Gait::default());
                 assert!(all[i + 1..].iter().all(|o| *o != all[i]), "{i}");
             }
+        }
+    }
+
+    /// A flourish must ease in and out: no category may start one at speed.
+    #[test]
+    fn flourishes_start_and_end_gently() {
+        let dt = 1.0 / 120.0;
+        for (c, ..) in CATEGORIES {
+            let sample = |time: f32| gait(c, Kind::Generic, Pace { time, stride: 0.0, idle: 1.0, walk: 0.0, run: 0.0 });
+            let mut biggest = 0.0f32;
+            let mut speed_before: Option<[f32; 9]> = None;
+            let mut last = sample(0.0);
+            for i in 1..(30.0 / dt) as usize {
+                let now = sample(i as f32 * dt);
+                // A full turn is where it started, so turns are compared round the circle.
+                let turn = |d: f32| (d + 180.0).rem_euclid(360.0) - 180.0;
+                let v = [
+                    now.t[0] - last.t[0], now.t[1] - last.t[1], now.t[2] - last.t[2],
+                    turn(now.r[0] - last.r[0]), turn(now.r[1] - last.r[1]), turn(now.r[2] - last.r[2]),
+                    turn(now.wrist[0] - last.wrist[0]), turn(now.wrist[1] - last.wrist[1]), turn(now.wrist[2] - last.wrist[2]),
+                ];
+                if let Some(b) = speed_before {
+                    // The change of speed between two 1/120 s steps: translation in blocks, turns in degrees.
+                    for k in 0..9 {
+                        let limit = if k < 3 { 0.0009 } else { 0.28 };
+                        biggest = biggest.max((v[k] - b[k]).abs() / limit);
+                    }
+                }
+                speed_before = Some(v);
+                last = now;
+            }
+            assert!(biggest < 1.0, "{c:?}: speed changes {biggest:.2} times the allowance");
         }
     }
 

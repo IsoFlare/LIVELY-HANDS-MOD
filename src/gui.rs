@@ -1,5 +1,5 @@
 //! The settings screen in the game, and the settings file.
-use crate::{config::Config, ui, App};
+use crate::{config::Config, presets, ui, App};
 use mod_api::client::widgets::ScreenWidget;
 use mod_api::{ClientHost, DrawContext};
 use std::path::PathBuf;
@@ -21,6 +21,11 @@ fn write(path: PathBuf, config: &Config) -> std::io::Result<()> {
     let part = path.with_extension("tmp");
     std::fs::write(&part, config.save())?;
     std::fs::rename(part, path)
+}
+
+/// Looks at the preset files again.
+fn refresh(host: &dyn ClientHost, app: &mut App) {
+    app.ui.slots = presets::list(&host.config_dir());
 }
 
 pub fn load_once(host: &dyn ClientHost, app: &mut App) {
@@ -56,6 +61,8 @@ pub fn closed(host: &dyn ClientHost, app: &mut App) {
     app.ui.opened = None;
     app.ui.list = None;
     app.ui.armed = false;
+    app.ui.confirm_import = false;
+    app.ui.studio.on = false;
     app.ui.message.clear();
     app.preview = None;
 }
@@ -94,6 +101,7 @@ impl Panel {
     pub fn open(app: &Arc<Mutex<App>>, host: &dyn ClientHost, screen: [f32; 2]) -> Panel {
         if let Ok(mut app) = app.lock() {
             load_once(host, &mut app);
+            refresh(host, &mut app);
             // A resize builds the widget again: keep what Revert goes back to.
             if app.ui.opened.is_none() {
                 app.ui.opened = Some(app.config.clone());
@@ -112,7 +120,16 @@ impl Panel {
     }
 
     fn run(&mut self, host: &mut dyn ClientHost, app: &mut App, action: ui::Action) {
-        match ui::act(action, self.screen, &mut app.ui, &mut app.config) {
+        let tab = app.ui.tab;
+        let effect = ui::act(action, self.screen, &mut app.ui, &mut app.config);
+        if app.ui.tab != tab {
+            app.ui.tab_at = app.now();
+        }
+        self.run_effect(host, app, effect);
+    }
+
+    fn run_effect(&mut self, host: &mut dyn ClientHost, app: &mut App, effect: ui::Effect) {
+        match effect {
             ui::Effect::None => {}
             ui::Effect::Save => save(host, app),
             ui::Effect::Close => {
@@ -121,21 +138,67 @@ impl Panel {
                 self.closing = true;
             }
             ui::Effect::SaveSlot(i) => {
-                app.ui.message = match write(file(host, Some(i)), &app.config) {
-                    Ok(()) => format!("Saved to setup {}", i + 1),
+                let name = app.ui.slots[i].clone().unwrap_or_else(|| ui::default_name(i));
+                app.ui.message = match presets::save(&host.config_dir(), i, &name, &app.config) {
+                    Ok(()) => format!("Saved {name}"),
                     Err(_) => "Could not save".into(),
                 };
+                refresh(host, app);
             }
             ui::Effect::LoadSlot(i) => {
-                app.ui.message = match std::fs::read_to_string(file(host, Some(i))) {
-                    Ok(text) => {
-                        app.config = Config::load(&text);
-                        format!("Loaded setup {}", i + 1)
+                app.ui.message = match presets::load(&host.config_dir(), i) {
+                    Some((config, name)) => {
+                        app.config = config;
+                        app.ui.message = String::new();
+                        let shown = format!("Loaded {name}");
+                        app.ui.preset = Some(name);
+                        shown
                     }
-                    Err(_) => format!("Setup {} is empty", i + 1),
+                    None => format!("Slot {} is empty", i + 1),
                 };
             }
+            ui::Effect::RenameSlot(i, name) => {
+                app.ui.message = match presets::rename(&host.config_dir(), i, &name) {
+                    Ok(()) => format!("Named {name}"),
+                    Err(_) => "Could not rename".into(),
+                };
+                refresh(host, app);
+            }
+            ui::Effect::DuplicateSlot(i) => {
+                app.ui.message = match presets::duplicate(&host.config_dir(), i) {
+                    Ok(to) => {
+                        app.ui.slot = to;
+                        format!("Copied to {}", to + 1)
+                    }
+                    Err(_) => "Could not copy".into(),
+                };
+                refresh(host, app);
+            }
+            ui::Effect::DeleteSlot(i) => {
+                app.ui.message = match presets::delete(&host.config_dir(), i) {
+                    Ok(()) => "Deleted".into(),
+                    Err(_) => "Could not delete".into(),
+                };
+                refresh(host, app);
+            }
             ui::Effect::Preview(p) => app.preview = Some((p, app.now())),
+            ui::Effect::StudioRestart => app.studio_restart(),
+            ui::Effect::Export => {
+                app.ui.message = match write(host.config_dir().join(ui::EXPORT_FILE), &app.config) {
+                    Ok(()) => format!("Exported to {}", ui::EXPORT_FILE),
+                    Err(_) => "Could not export".into(),
+                };
+            }
+            ui::Effect::Import => {
+                app.ui.message = match std::fs::read_to_string(host.config_dir().join(ui::EXPORT_FILE)) {
+                    Ok(text) => {
+                        app.config = Config::load(&text);
+                        app.ui.preset = None;
+                        "Imported settings".into()
+                    }
+                    Err(_) => format!("No {} found", ui::EXPORT_FILE),
+                };
+            }
         }
     }
 }
@@ -155,14 +218,15 @@ impl ScreenWidget for Panel {
         _partial_tick: f32,
     ) {
         let Ok(app) = self.app.lock() else { return };
-        self.typing = app.ui.editing.is_some();
+        self.typing = app.ui.editing.is_some() || app.ui.naming.is_some();
         let panel = ui::panel(self.screen, &app.ui, self.left_handed);
         let els = ui::layout(self.screen, &app.ui, &app.config, self.left_handed);
         // Slide in from the panel's own edge.
         let t = ((app.now() - app.opened_at) / 0.18).clamp(0.0, 1.0);
         let away = if panel[0] < self.screen[0] / 2.0 { -1.0 } else { 1.0 };
         let shift = away * (1.0 - t).powi(3) * (panel[2] + 8.0);
-        ui::paint(&mut Screen(draw), panel, &els, mouse, shift.round());
+        let fade = (app.now() - app.ui.tab_at) / 0.16;
+        ui::paint(&mut Screen(draw), panel, &els, mouse, shift.round(), fade);
     }
 
     fn mouse_clicked(
@@ -191,7 +255,7 @@ impl ScreenWidget for Panel {
             // A tap elsewhere finishes typing.
             None => ui::commit(&mut app.ui, &mut app.config),
         }
-        self.typing = app.ui.editing.is_some();
+        self.typing = app.ui.editing.is_some() || app.ui.naming.is_some();
         drop(guard);
         if std::mem::take(&mut self.closing) {
             host.close_screen();
@@ -228,9 +292,29 @@ impl ScreenWidget for Panel {
         true
     }
 
-    fn key_pressed(&mut self, _host: &mut dyn ClientHost, key: &str, _repeat: bool, _modifiers: u32) -> bool {
+    fn key_pressed(&mut self, host: &mut dyn ClientHost, key: &str, _repeat: bool, _modifiers: u32) -> bool {
         let app = Arc::clone(&self.app);
         let Ok(mut app) = app.lock() else { return false };
+        let app = &mut *app;
+        // A preset name is being typed.
+        if app.ui.naming.is_some() {
+            match key {
+                "key.keyboard.enter" | "key.keyboard.keypad.enter" => {
+                    if let Some((slot, name)) = ui::finish_name(&mut app.ui) {
+                        self.run_effect(host, app, ui::Effect::RenameSlot(slot, name));
+                    }
+                }
+                "key.keyboard.escape" => app.ui.naming = None,
+                "key.keyboard.backspace" => {
+                    if let Some((_, typed)) = &mut app.ui.naming {
+                        typed.pop();
+                    }
+                }
+                _ => {}
+            }
+            self.typing = app.ui.editing.is_some() || app.ui.naming.is_some();
+            return true;
+        }
         if app.ui.editing.is_none() {
             return false;
         }
@@ -253,6 +337,10 @@ impl ScreenWidget for Panel {
 
     fn char_typed(&mut self, _host: &mut dyn ClientHost, c: char, _modifiers: u32) -> bool {
         let Ok(mut app) = self.app.lock() else { return false };
+        if app.ui.naming.is_some() {
+            ui::type_name(&mut app.ui, c);
+            return true;
+        }
         ui::type_char(&mut app.ui, c);
         app.ui.editing.is_some()
     }
