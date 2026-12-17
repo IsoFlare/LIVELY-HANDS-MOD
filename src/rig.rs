@@ -456,11 +456,13 @@ pub struct Strength {
     pub look: f32,
     pub jump: f32,
     pub swing: f32,
+    /// How much of the footfall bounce shows.
+    pub bob: f32,
 }
 
 impl Default for Strength {
     fn default() -> Self {
-        Strength { idle: 1.0, walk: 1.0, look: 1.0, jump: 1.0, swing: 1.0 }
+        Strength { idle: 1.0, walk: 1.0, look: 1.0, jump: 1.0, swing: 1.0, bob: 1.0 }
     }
 }
 
@@ -483,28 +485,29 @@ pub fn hand_motion(
     k: &Strength,
     attack: f32,
     equip: f32,
-    busy: bool,
+    busy: f32,
 ) -> (V, V) {
     let s = side(left);
     let phase = if left { PI } else { 0.0 };
     let mut t = [0.0f32; 3];
     let mut r = [0.0f32; 3];
     // Using an item (eating, aiming): keep it nearly still.
-    let calm = if busy { 0.15 } else { 1.0 };
+    // Eased with how busy the hand is, so starting or ending a use is not a jump.
+    let calm = 1.0 - 0.85 * busy.clamp(0.0, 1.0);
 
     let breath = (m.time * 1.7 + phase * 0.3).sin();
     t[1] += breath * 0.010 * k.idle * calm;
     r[2] += s * (m.time * 1.1 + phase).sin() * 1.0 * k.idle * calm;
 
     // Kept small: the game's view bobbing already moves the hands.
-    let step = m.speed.min(1.3) * k.walk * calm;
+    let step = m.speed.min(1.3) * k.walk * k.bob * calm;
     t[0] += m.stride.sin() * 0.012 * step;
     // Smooth at the bottom of each footfall, so nothing jerks.
     t[1] -= (m.stride * 2.0).cos() * 0.007 * step;
     t[2] += (m.stride + phase).sin() * 0.012 * step;
     r[0] += (m.stride + phase).sin() * 1.2 * step;
     // Sprinting: the arms pump in turn.
-    let pump = (m.stride + phase).sin() * m.sprint * k.walk.min(1.5) * calm;
+    let pump = (m.stride + phase).sin() * m.sprint * (k.walk * k.bob).min(1.5) * calm;
     t[1] += pump * 0.014;
     t[2] -= pump * 0.022;
     r[0] += pump * 2.0;
@@ -659,7 +662,7 @@ mod tests {
 
     #[test]
     fn standing_still_barely_moves() {
-        let (t, r) = hand_motion(false, Kind::Generic, &Motion::default(), &Strength::default(), 0.0, 0.0, false);
+        let (t, r) = hand_motion(false, Kind::Generic, &Motion::default(), &Strength::default(), 0.0, 0.0, 0.0);
         assert!(t.iter().all(|v| v.abs() < 0.02), "{t:?}");
         assert!(r.iter().all(|v| v.abs() < 2.0), "{r:?}");
     }

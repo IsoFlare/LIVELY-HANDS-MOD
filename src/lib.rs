@@ -10,6 +10,8 @@ mod motion;
 mod moves;
 mod gait;
 mod pack;
+mod presets;
+pub mod studio;
 
 use anim::{Frame, HandState};
 use config::{g, Category, Config};
@@ -40,6 +42,11 @@ pub(crate) struct App {
     pub track: motion::Track,
     /// A preview the screen asked for, and when it began.
     pub preview: Option<(ui::Preview, f32)>,
+    /// The Studio's own clock, the clock a frame earlier, and what it asked of the hands this frame.
+    pub studio_clock: f32,
+    pub studio_fresh: bool,
+    pub studio_seen: f32,
+    pub studio_drive: studio::Drive,
     pub screen_was_open: bool,
     pub opened_at: f32,
     started: Instant,
@@ -58,6 +65,10 @@ impl Default for App {
             hands: Default::default(),
             track: Default::default(),
             preview: None,
+            studio_clock: 0.0,
+            studio_fresh: true,
+            studio_seen: 0.0,
+            studio_drive: studio::Drive::default(),
             screen_was_open: false,
             opened_at: 0.0,
             started: Instant::now(),
@@ -70,6 +81,31 @@ impl Default for App {
 impl App {
     pub fn now(&self) -> f32 {
         self.started.elapsed().as_secs_f32()
+    }
+
+    pub fn studio_restart(&mut self) {
+        self.studio_clock = 0.0;
+        self.studio_fresh = true;
+        self.studio_seen = self.now();
+    }
+
+    /// The Studio is open on its page with a clip picked.
+    fn studio_running(&self) -> bool {
+        self.screen_was_open && self.ui.tab == ui::STUDIO && self.ui.studio.on
+    }
+
+    /// Moves the Studio's clock once a frame and works out what the hands are asked to do.
+    fn studio_step(&mut self, now: f32) {
+        let s = self.ui.studio;
+        let dt = (now - self.studio_seen).clamp(0.0, 0.1);
+        self.studio_seen = now;
+        let before = if self.studio_fresh { -1.0 } else { self.studio_clock };
+        self.studio_fresh = false;
+        if s.playing {
+            self.studio_clock += dt * s.speed;
+        }
+        let list = studio::clips(s.item);
+        self.studio_drive = studio::drive(list[s.clip.min(list.len() - 1)], self.studio_clock, before);
     }
 
     /// Where this item is held. The pack's model is read once, then remembered.
@@ -274,7 +310,7 @@ impl Hooks for Mod {
 
         let loaded = info.crossbow && stack.is_some_and(charged);
         let mut known_pose = true;
-        let used = match host.local_item_use() {
+        let mut used = match host.local_item_use() {
             Some(u) if u.hand == hand => {
                 let ticks = u.ticks_used as f32 + partial;
                 match info.animation {
@@ -304,8 +340,39 @@ impl Hooks for Mod {
 
         let mut motion = app.track.blend(partial);
         let (mut poke, mut lower) = (false, 0.0);
-        if let Some((kind, at)) = app.preview {
+        let studio_on = app.studio_running();
+        let mut tuned: Option<Config> = None;
+        if studio_on {
+            if index == 0 {
+                app.studio_step(now);
+            }
+            let (d, s) = (app.studio_drive, app.ui.studio);
+            if d.walk {
+                motion.speed = 1.0;
+                motion.stride = d.stride;
+                if d.sprint {
+                    motion.speed = 1.3;
+                    motion.sprint = 1.0;
+                }
+            }
+            motion.lift = motion.lift.max(d.lift);
+            if s.hand == 2 || s.hand == index {
+                poke |= d.poke;
+                lower = d.lower;
+                if let Some(u) = d.used {
+                    used = u;
+                    known_pose = true;
+                }
+            }
+            if (s.power - 1.0).abs() > 1e-3 {
+                let mut c = app.config.clone();
+                c.global[g::INTENSITY] = config::GLOBAL[g::INTENSITY].clamp(c.global[g::INTENSITY] * s.power);
+                tuned = Some(c);
+            }
+        }
+        if let Some((kind, at)) = app.preview.filter(|_| !studio_on) {
             let t = now - at;
+            // The hand being edited takes the preview; on the other pages, the main one.
             let edited = if app.ui.tab == 1 { app.ui.hand % 2 } else { 0 };
             match kind {
                 // One swing: taken by the hand being edited, then forgotten.
@@ -324,6 +391,23 @@ impl Hooks for Mod {
                     if kind == ui::Preview::Sprint {
                         motion.speed = 1.3;
                         motion.sprint = 1.0;
+                    }
+                }
+                // A jump: up, then back down.
+                ui::Preview::Jump if t < 0.8 => {
+                    motion.lift = (t / 0.8 * std::f32::consts::PI).sin() * 0.45;
+                }
+                // The edited hand eats (or drinks) for two seconds.
+                ui::Preview::Eat if t < 2.0 => {
+                    if index == edited && !info.crossbow {
+                        used = Use::Eat { time: (40.0 - t * 20.0).max(1.0), duration: 40.0 };
+                        known_pose = true;
+                    }
+                }
+                ui::Preview::Block if t < 1.6 => {
+                    if index == edited {
+                        used = Use::Block;
+                        known_pose = true;
                     }
                 }
                 _ => app.preview = None,
@@ -351,7 +435,7 @@ impl Hooks for Mod {
             charge: if matches!(used, Use::Crossbow { .. }) { stack.map_or(25.0, charge_ticks) } else { 25.0 },
             other_swing: if index == 1 { app.hands[0].swinging(now) } else { 0.0 },
         };
-        let out = anim::compose(&app.config, &mut app.hands[index], &frame, &motion);
+        let out = anim::compose(tuned.as_ref().unwrap_or(&app.config), &mut app.hands[index], &frame, &motion);
         render.translation = out.translation;
         render.rotation = out.rotation;
         render.scale = out.scale;

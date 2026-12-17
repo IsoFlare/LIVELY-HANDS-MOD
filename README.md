@@ -20,21 +20,42 @@
 
 ## Download and test
 
-1. Download **[lively_hands-0.6.1.smod](downloads/lively_hands-0.6.1.smod)** (click it, then the download button), or check the **[Releases page](../../releases)** for newer versions. Older versions: [0.5.0](downloads/lively_hands-0.5.0.smod), [0.4.0](downloads/lively_hands-0.4.0.smod).
+1. Download **[lively_hands-0.9.0.smod](downloads/lively_hands-0.9.0.smod)** (click it, then the download button), or check the **[Releases page](../../releases)** for other versions. Older versions: [0.6.1](downloads/lively_hands-0.6.1.smod), [0.5.0](downloads/lively_hands-0.5.0.smod), [0.4.0](downloads/lively_hands-0.4.0.smod).
 2. **Phone (64-bit ARM, Starling Preview):** open the `.smod` with Starling, then go to
    **Options > Mods > Compile**.
 3. If the build fails, send the ZIP from **Options > Diagnostics** in a new issue.
 
-Current version: **0.6.1 (beta)**
+Current version: **0.9.0 (beta)**
 
 ## Showcase
 
-[![Lively Hands 0.6.1 showcase](docs/showcase-preview.png)](docs/showcase-preview.mp4)
+[![Lively Hands 0.9.0 showcase](docs/showcase-preview.png)](docs/showcase-preview.mp4)
 
-▶ [Watch the 2 minute showcase](docs/showcase-preview.mp4). **Note:** this is a *preview render* made to show the
-animations, **not recording from inside the game**.
+▶ [Watch the 40 second showcase](docs/showcase-preview.mp4). **Note:** this is a *preview render* made from the
+mod's animation code with stand-in item art, **not a recording from inside the game**.
 
-## What's new in 0.6.1
+## What's new in 0.9.0
+
+- **Spear:** light and quick, with a springy carry and thrusts that draw back, follow through and chain into
+  each other without snapping.
+- **Trident:** heavier, with slow breathing, a charge that draws back and trembles, and a throw that recovers smoothly.
+- **Shield:** it rises, holds while still moving with your body, and lowers smoothly.
+- **New menu:** a sidebar with seven pages (Overview, Hands, Items, Movement, Studio, Presets, Advanced) in a
+  dark charcoal and amber theme, with hints, a pager, and tap-a-name-to-reset.
+- **Animation Studio:** play spear, trident, shield and movement clips on the item in your hand, with
+  Play/Pause, Restart, Speed and Intensity.
+- **Presets:** Default, Smooth, Cinematic, Dynamic, Combat, Lightweight and Items only, plus eight slots of
+  your own that you can save, load, name, copy and delete. **Export / Import** the whole configuration to a file.
+- **Hands:** Mirror Both Hands, Main > Off / Off > Main copy, and Reset main / off / both hands.
+- **Items:** grouped as Combat, Tools, Utility and Consumables, each with idle, walk, sprint, smoothness and tempo.
+- Spears and fishing rods now have their own item settings. Old settings files still load.
+
+Still beta: nothing here has been tuned in game yet, and a trident has no "returning" animation (the game
+gives mods no state for it). Tell me what looks off.
+
+## Earlier changes
+
+### What was new in 0.6.1
 
 - **Calmer walking and running:** much smaller, smoother hand motion, so the hands no longer waggle.
 - **Spear:** held and drawn by the mod in its own stance, with the fist on the shaft. It is carried
@@ -43,11 +64,11 @@ animations, **not recording from inside the game**.
   a strain while you charge a throw, and a **riptide dash** that drives it out point first and spins it.
 - **Lantern:** hangs from a steady fist and swings like a weight; it trails when you run or turn.
 - **Bow:** held face on, with the hand on the handle and the string hand at the arrow.
-- Spears now count under **Tridents/Spears** in the Items tab.
+- Spears counted under Tridents in the Items tab.
 
 Still beta: the spear and the riptide spin have not been tuned in game yet. Tell me what looks off.
 
-## What was new in 0.5.0
+### What was new in 0.5.0
 
 - Each kind of item has its own way of being carried while standing, walking and running, with a small
   flourish now and then when you stand still.
@@ -80,20 +101,44 @@ or tap the number and type. Swing, Switch, Walk and Sprint play that motion as a
 Changes are saved when you tap Apply or Done, or close the screen. Revert goes back to how the
 settings were when the screen opened. Reset clears the page's section; Reset all asks twice.
 
-### Tabs
+### Pages
 
-- **General:** on/off, arms, hand scale, arm width/length/depth (slim by default), animation speed, intensity,
-  smoothness, transition speed, action effects.
-- **Hands:** Main and Off move a hand together with its item. Main arm and Off arm move only the
-  arm, to line it up with the item (useful with resource packs that reshape items).
-- **Items:** moves only the item, not the arm. Position, rotation and scale for 13 categories (swords, axes,
-  pickaxes, shovels, hoes, bows, crossbows, shields, tridents, food, potions, blocks, other), plus intensity,
-  swing speed, swing angle and swing style (Game, Slash, Chop, Pick, Dig, Till, Thrust, Place). Copy a
-  category to another or all. Every style but Game winds up, hits, carries through and bounces back. Quick
-  attacks chain into a combo (Combo swings, in Motion, turns this off). Bare-handed punches use each fist in turn.
-- **Motion:** swing speed and angle, item switching, idle, walking, sprinting, turn lag, jumping,
-  sneaking, swimming and crawling, climbing.
-- **Presets:** Default, Calm, Lively, Cinematic, Compact, Items only, and three slots of your own.
+A sidebar on the left lists the seven pages; the heading and, where a page has more rows than fit,
+a "1/3" pager sit at the top of the content. The name of a setting is also its reset button, and
+the line above Reset explains whatever the pointer is over. The sidebar shows "Edited" once anything
+differs from how it was when the screen opened.
+
+- Overview: the version, an on/off switch, which preset the settings are (Default, Smooth, ... or
+  Custom), how many custom presets are saved, quick speed / intensity / smoothness sliders, shortcuts,
+  Mirror and Reset both hands.
+- Hands (Hand Editor): Main hand and Off hand move a hand together with its item; Main arm and Off arm
+  move only the arm. Each side has its own Amount and Tempo. Mirror: On/Off makes the off hand and
+  arm the reflection of the main ones (left/right and two of the turns swap sides). Main > Off and
+  Off > Main copy one side to the other, reflected. Reset main, Reset off and Reset both hands put
+  hands, arms and their Amount/Tempo back (a mirrored pair is always reset together).
+- Items (Item Animations): moves only the item. Categories are grouped as Combat (swords, axes,
+  spears, tridents, shields), Tools (pickaxes, shovels, hoes), Utility (bows, crossbows, fishing rods,
+  blocks, other) and Consumables (food, potions). Per category: position, rotation, scale,
+  intensity, swing speed / angle / style, idle tempo, idle motion, walk motion, sprint motion and
+  smoothness. Copy a category to another or all.
+- Movement: how strongly each movement shows (idle, walk, sprint, jump and fall, sneak, swim, climb,
+  swing speed and angle, action effects, combo) and how it is blended and timed (speed, intensity,
+  smoothness, transition, camera response, hand bobbing, raise and lower speed, switching).
+- Studio (Animation Studio): pick Spear, Trident, Shield or Moves, then a clip (spear idle / walk /
+  sprint / attack, trident idle / walk / charge / throw, shield idle / walk / block / sprint, or walk /
+  sprint / jump / switch), the hand (Main, Off or Both), and Play, Pause, Restart, Speed and Intensity.
+  The clip loops on the item you are holding, so hold the matching item (the page says when you are
+  not). Edit item opens that item's settings.
+- Presets: Default, Smooth, Cinematic, Dynamic, Combat, Lightweight, Items only, and eight presets of
+  your own (Save, Load, Name, Copy, Delete). Export settings writes every setting to
+  lively_hands-export.txt in the mod's config folder; Import settings reads it back (asks twice).
+- Advanced: show arms, Fit 3D packs, hand scale, arm width, length and depth.
+
+Spears, tridents and shields each have their own motion: the spear is light and quick (springy
+carry, thrusts with a draw-back and follow-through that chain into each other); the trident is
+heavy (slow breathing, a charge that draws back and trembles, a throw that recovers); the shield is
+steady (it rises, holds with the body's motion, and lowers). Old settings files load as before:
+spears start from the trident's settings and fishing rods from "other".
 
 ### Known limits (beta)
 
@@ -128,6 +173,7 @@ Source layout:
 - `src/motion.rs`: per-tick reading of the player
 - `src/config.rs`: settings, categories, presets, file format
 - `src/ui.rs`: settings screen layout and actions; `src/gui.rs`: the screen in game and the files
+- `src/studio.rs`: the Animation Studio clips; `src/presets.rs`: custom preset slot files
 - `src/math.rs`: the transform maths
 
 ## Credits
