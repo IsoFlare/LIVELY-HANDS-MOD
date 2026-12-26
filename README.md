@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/logo.png" alt="Lively Hands logo" width="320">
+  <img src="docs/lively-hands-logo.png" alt="Lively Hands logo" width="320">
 </p>
 
 <h1 align="center">Lively Hands <sup>BETA</sup></h1>
