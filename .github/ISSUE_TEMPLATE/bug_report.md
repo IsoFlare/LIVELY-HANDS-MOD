@@ -1,18 +1,28 @@
 ---
 name: Beta bug report
-about: Something broke while testing Lively Hands
+about: Report a crash, build failure, visual problem, or setting issue
 title: "[Bug] "
 labels: bug, beta
 ---
 
-**Mod version** (e.g. 0.4.0):
+**Lively Hands version:**
 
-**Device and game build:**
+**Starling/game build:**
+
+**Device:**
+
+**Held item or action:**
 
 **What happened:**
 
-**What you expected:**
+**What did you expect:**
 
 **Steps to reproduce:**
 
-**Diagnostics ZIP** (Options > Diagnostics, attach if the build failed or the game crashed):
+1.
+2.
+3.
+
+**Screenshots or video:**
+
+**Diagnostics ZIP:** Attach it for crashes or build failures when available.
