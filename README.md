@@ -31,14 +31,6 @@ This is a client-side visual mod: it does not change reach, speed, or damage. It
 
 Built for **Minecraft 26.3 / Starling build `814d486`**. See the [0.7.0 release page](https://github.com/IsoFlare/LIVELY-HANDS-MOD/releases/tag/V0.7.0) for details and the [Releases page](../../releases) for other versions.
 
-## Showcase
-
-[![Lively Hands showcase preview](docs/showcase-preview.png)](docs/showcase-preview.mp4)
-
-▶ [Watch the showcase](docs/showcase-preview.mp4)
-
-> **Preview only:** this render uses the mod's animation code and stand-in item art; it is not an in-game recording.
-
 ## Feedback and bug reports
 
 [Open an issue](../../issues/new/choose) and include your device, game and Starling build, the item or action involved, and steps to reproduce the problem. For a crash or failed build, attach the ZIP from **Options > Diagnostics** if available.
