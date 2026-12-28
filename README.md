@@ -10,8 +10,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/IsoFlare/LIVELY-HANDS-MOD/releases/download/V0.8.0/lively_hands-0.8.0.smod"><b>⬇ Download Lively Hands 0.8.0 (latest release)</b></a>
-  · <a href="https://github.com/IsoFlare/LIVELY-HANDS-MOD/releases/tag/V0.8.0">Release notes</a>
+  <a href="https://github.com/IsoFlare/LIVELY-HANDS-MOD/raw/main/downloads/lively_hands-0.8.0.smod"><b>⬇ Download Lively Hands 0.8.0 (latest)</b></a>
+  · <a href="#latest-release-080-beta">What's new</a>
   · <a href="../../issues/new/choose">Report a bug</a>
 </p>
 
@@ -32,11 +32,11 @@ This is a client-side visual mod: it does not change reach, speed, or damage. It
 
 ## Install
 
-1. [Download the 0.8.0 `.smod` file](https://github.com/IsoFlare/LIVELY-HANDS-MOD/releases/download/V0.8.0/lively_hands-0.8.0.smod).
+1. [Download the 0.8.0 `.smod` file](https://github.com/IsoFlare/LIVELY-HANDS-MOD/raw/main/downloads/lively_hands-0.8.0.smod).
 2. Open the file with Starling.
 3. In game, go to **Options > Mods > Compile**.
 
-Built for **Minecraft 26.3 / Starling build `814d486`**. See the [0.8.0 release page](https://github.com/IsoFlare/LIVELY-HANDS-MOD/releases/tag/V0.8.0) for details and the [Releases page](../../releases) for other versions.
+Built for **Minecraft 26.3 / Starling build `814d486`**. Older versions are on the [Releases page](../../releases) and in [downloads](downloads).
 
 ## Feedback and bug reports
 
